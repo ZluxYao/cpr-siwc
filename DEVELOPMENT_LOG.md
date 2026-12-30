@@ -1,5 +1,18 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.5`：修复 CPR 扩展页沙箱 iframe 中 `Failed to fetch`
+
+- **问题**：用户在真实 CPR `3.70.0` 成功启用并打开 `cpr-siwc` `v0.1.4` 页面后，接口调用报 `Failed to fetch`。
+- **根因**：CPR `3.70.0` 管理扩展 v2 页面运行在沙箱 iframe 中，必须通过宿主注入的 `window.codexProxyPlugin.request({ method, path, query, contentType, body })` 发起 RPC 代理调用，而非浏览器原生 `fetch('./api/...')`。
+- **具体改动与涉及文件**：
+  - [types.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/types.ts)：补齐 `PluginBridge` 类型声明（`version: number`, `theme: string`, `request(...)`）；
+  - [api.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/api.ts)：改用 `window.codexProxyPlugin.request` 调用管理路由并解码 `ArrayBuffer` JSON 响应；
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml`、`backend/Cargo.lock` 升级至 `0.1.5`，新增 `docs/releases/v0.1.5.md`。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，336ms）通过；
+  - 后端：`cargo test --offline`（15/15 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项**：待用户在 CPR `3.70.0` 升级至 `v0.1.5` 后验证账号列表正常加载与绑定/验证/推理全链路。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.4`：修复真实 CPR `3.70.0` 启用插件时「上游适配器注册失败」阻塞问题
 
 - **问题**：用户在真实 CPR `3.70.0` 启用 `cpr-siwc` `v0.1.2` 时报错「上游适配器注册失败」。

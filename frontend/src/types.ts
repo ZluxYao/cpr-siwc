@@ -1,9 +1,22 @@
+export interface PluginBridge {
+  version: number
+  theme: string
+  request(input: {
+    method: string
+    path: string
+    query?: string
+    contentType?: string
+    body?: string
+  }): Promise<{
+    status: number
+    contentType: string
+    body: ArrayBuffer
+  }>
+}
+
 declare global {
   interface Window {
-    codexProxyPlugin?: {
-      theme?: string
-      apiBase?: string
-    }
+    codexProxyPlugin?: PluginBridge
   }
 }
 

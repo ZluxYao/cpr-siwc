@@ -1,26 +1,35 @@
 import type { BeginAuthResult, BootstrapData, PluginSettings, SiwcSlotView, VerifyResult } from './types'
 
-function apiUrl(path: string): string {
-  const base = window.codexProxyPlugin?.apiBase?.replace(/\/+$/, '')
-  if (base) return `${base}/${path.replace(/^\/+/, '')}`
-  return `./${path.replace(/^\/+/, '')}`
-}
-
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const resp = await fetch(apiUrl(path), {
+  const host = window.codexProxyPlugin
+  if (!host || host.version !== 2 || typeof host.request !== 'function') {
+    throw new Error('请从 Codex Proxy RS 的插件管理页面打开本扩展')
+  }
+  const [rawRoute, rawQuery] = path.split('?')
+  const route = rawRoute.replace(/^\/+/, '')
+  const reply = await host.request({
     method,
-    headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
-    body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+    path: route,
+    query: rawQuery ?? '',
+    ...(method === 'POST'
+      ? { contentType: 'application/json', body: JSON.stringify(body ?? {}) }
+      : {}),
   })
-  const text = await resp.text()
+  const text = new TextDecoder().decode(reply.body)
   let parsed: Record<string, unknown> = {}
   try {
     parsed = text ? JSON.parse(text) : {}
   } catch {
-    throw new Error(`接口返回非 JSON（HTTP ${resp.status}）`)
+    throw new Error(`接口返回非 JSON（HTTP ${reply.status}）`)
   }
-  if (!resp.ok || typeof parsed.error === 'string') {
-    throw new Error((parsed.error as string) || (parsed.message as string) || `请求失败（HTTP ${resp.status}）`)
+  const errObj = parsed.error
+  const errMsg = typeof errObj === 'string'
+    ? errObj
+    : (errObj && typeof errObj === 'object' && typeof (errObj as Record<string, unknown>).message === 'string')
+      ? String((errObj as Record<string, unknown>).message)
+      : (typeof parsed.message === 'string' ? parsed.message : '')
+  if (reply.status < 200 || reply.status >= 300 || errMsg) {
+    throw new Error(errMsg || `请求失败（HTTP ${reply.status}）`)
   }
   return parsed as T
 }
