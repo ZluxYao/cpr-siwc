@@ -64,8 +64,8 @@ body {
 /* Notices */
 .notice {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
   font-size: 13px;
@@ -73,8 +73,11 @@ body {
   border: 1px solid var(--separator);
   background: var(--surface);
   color: var(--label);
+  flex-wrap: wrap;
 }
-.notice svg { flex-shrink: 0; margin-top: 2px; }
+.notice > span { flex: 1; min-width: 200px; }
+.notice-action { flex-shrink: 0; margin-left: auto; }
+.notice svg { flex-shrink: 0; }
 .notice.tone-warning {
   background: color-mix(in srgb, var(--orange) 10%, var(--surface));
   border-color: color-mix(in srgb, var(--orange) 34%, transparent);

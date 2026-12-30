@@ -12,8 +12,9 @@
 
 - [x] `v0.1.1`：对照 CPR `3.70.0` 宿主源码深度复核并修复 8 项隐患（分页与代理名对齐、缺失 `upstream` 绑定自动检测与一键补全、`upstream_model` 覆写、SIWC 401 强刷重试与 OA 故障隔离、SSE `ContentKind` 强校验、`verify_eligibility` 流内错误识别、停用账号提示、前端 verified 筛选与死字段清理）
 - [x] `v0.1.2`：第二轮安全与协议深度复核（JWKS 预热防毁一次性 RT、移除 `input_audio` 误改写、清理 `generate`/`stream_options`/`tool_search`、跨租户 `session_id`/`prompt_cache_key` 隔离、OIDC `crit`/`azp`/`nbf`/`iat` 校验、结构化 403 识别防误判、`auth_sessions` 过期自动清理）
+- [x] `v0.1.3`：第三轮 CPR `observation`/`failure`/`event` 边界全面净化、推理热路径解耦至后台 `maintenance` 漂移重同步、`.done` 工具参数兜底及提示条按钮排版优化
 
 ## 待办 / 后续演进
 
-- [ ] 在真实 CPR `3.70.0` 宿主机安装 `v0.1.2` 包并配置 `encryptionKey`，实测单号绑定 SIWC → 资格验证 → 开启通道 → Responses 流式推理与计费账本核验
+- [ ] 在真实 CPR `3.70.0` 宿主机安装 `v0.1.3` 包并配置 `encryptionKey`，实测单号绑定 SIWC → 资格验证 → 开启通道 → Responses 流式推理与计费账本核验
 - [ ] Phase 2：评估并按需补充 SIWC WebSocket 续链（`previous_response_id` 同连接复用）与 `codex_vscode` UA 自动旁路回落原生 Codex OAuth

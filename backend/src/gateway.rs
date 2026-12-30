@@ -2,7 +2,7 @@
 
 use crate::{
     crypto::SecretBox,
-    host::{now_ms, trigger_adapter_resync},
+    host::now_ms,
     siwc::{
         JwksCache, SIWC_NOT_ELIGIBLE_CODE, SIWC_RESPONSES_URL, ensure_fresh_access_token,
         extract_api_error, is_siwc_eligibility_error_obj, is_siwc_eligibility_rejection,
@@ -25,7 +25,7 @@ use gateway_plugin_sdk::{
 };
 use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// SIWC 不支持的通用及非 HTTP-SSE 字段（综合 ranxi2001 / zuchengchen / CLIProxyAPI / CPR 旧版实测清单）
@@ -471,6 +471,47 @@ fn parse_sse_block(block: &[u8]) -> Option<ParsedSseFrame> {
     })
 }
 
+fn sanitize_bounded(raw: &str, max_bytes: usize) -> Option<String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() <= max_bytes {
+        return Some(cleaned);
+    }
+    let mut out = String::new();
+    for ch in cleaned.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn sanitize_http_version(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "HTTP/0.9" | "0.9" => "HTTP/0.9".into(),
+        "HTTP/1.0" | "HTTP/1" | "1.0" => "HTTP/1.0".into(),
+        "HTTP/1.1" | "1.1" => "HTTP/1.1".into(),
+        "HTTP/2" | "HTTP/2.0" | "2" | "2.0" => "HTTP/2".into(),
+        "HTTP/3" | "HTTP/3.0" | "3" | "3.0" => "HTTP/3".into(),
+        _ => "unknown".into(),
+    }
+}
+
+fn sanitize_failure(mut f: UpstreamFailure) -> UpstreamFailure {
+    const MAX_RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+    f.code = f.code.and_then(|c| sanitize_bounded(&c, 256));
+    f.error_type = f.error_type.and_then(|t| sanitize_bounded(&t, 256));
+    f.status = f.status.filter(|s| (400..=599).contains(s));
+    f.retry_after_ms = f.retry_after_ms.map(|d| d.min(MAX_RETRY_AFTER_MS));
+    if f.message.trim().is_empty() {
+        f.message = "SIWC upstream request failed".into();
+    }
+    f
+}
+
 /// 将 Responses SSE 帧映射为符合 CPR `EventSequenceValidator` 约束的 `UpstreamAdapterEvent`
 pub struct ResponsesEventMapper {
     fallback_id: String,
@@ -479,18 +520,21 @@ pub struct ResponsesEventMapper {
     model: Option<String>,
     added_contents: BTreeMap<u32, ContentKind>,
     tool_call_ids: BTreeMap<u32, (String, Option<String>)>,
+    seen_tool_args: BTreeSet<u32>,
     completed: bool,
 }
 
 impl ResponsesEventMapper {
     pub fn new(upstream_model: &str) -> Self {
+        let safe_model = sanitize_bounded(upstream_model, 256).unwrap_or_else(|| "openai".into());
         Self {
             fallback_id: format!("resp_siwc_{}", Uuid::new_v4().simple()),
-            fallback_model: upstream_model.to_owned(),
+            fallback_model: safe_model.clone(),
             started_id: None,
-            model: Some(upstream_model.to_owned()),
+            model: Some(safe_model),
             added_contents: BTreeMap::new(),
             tool_call_ids: BTreeMap::new(),
+            seen_tool_args: BTreeSet::new(),
             completed: false,
         }
     }
@@ -505,13 +549,12 @@ impl ResponsesEventMapper {
         id: Option<&str>,
         model: Option<&str>,
     ) {
-        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-            self.model = Some(m.to_owned());
+        if let Some(m) = model.and_then(|s| sanitize_bounded(s, 256)) {
+            self.model = Some(m);
         }
         if self.started_id.is_none() {
             let chosen = id
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
+                .and_then(|s| sanitize_bounded(s, 512))
                 .unwrap_or_else(|| self.fallback_id.clone());
             self.started_id = Some(chosen.clone());
             facts.push(CanonicalEvent::Started {
@@ -602,9 +645,12 @@ impl ResponsesEventMapper {
                 let id = data["response"]["id"].as_str();
                 let model = data["response"]["model"].as_str();
                 self.ensure_started(&mut facts, id, model);
-                if let Some(tier) = data["response"]["service_tier"].as_str() {
+                if let Some(tier) = data["response"]["service_tier"]
+                    .as_str()
+                    .and_then(|s| sanitize_bounded(s, 64))
+                {
                     obs.get_or_insert_with(|| ResponseObservation::new("http_sse"))
-                        .service_tier = Some(tier.to_owned());
+                        .service_tier = Some(tier);
                 }
             }
             "response.output_item.added" => {
@@ -622,9 +668,9 @@ impl ResponsesEventMapper {
                         let cid = item["call_id"]
                             .as_str()
                             .or_else(|| item["id"].as_str())
-                            .unwrap_or("call_0")
-                            .to_owned();
-                        let name = item["name"].as_str().map(str::to_owned);
+                            .and_then(|s| sanitize_bounded(s, 512))
+                            .unwrap_or_else(|| format!("call_{idx}"));
+                        let name = item["name"].as_str().and_then(|s| sanitize_bounded(s, 512));
                         self.tool_call_ids.insert(idx, (cid.clone(), name.clone()));
                         if self.ensure_content(&mut facts, idx, ContentKind::ToolCall) {
                             let initial_args = item["arguments"]
@@ -632,6 +678,9 @@ impl ResponsesEventMapper {
                                 .or_else(|| item["input"].as_str())
                                 .unwrap_or_default()
                                 .to_owned();
+                            if !initial_args.is_empty() {
+                                self.seen_tool_args.insert(idx);
+                            }
                             facts.push(CanonicalEvent::ToolCallDelta {
                                 index: idx,
                                 id: cid,
@@ -676,8 +725,12 @@ impl ResponsesEventMapper {
                     && let Some(delta) = data["delta"].as_str()
                     && !delta.is_empty()
                 {
+                    self.seen_tool_args.insert(idx);
                     let (cid, name) = self.tool_call_ids.get(&idx).cloned().unwrap_or_else(|| {
-                        let fallback = data["item_id"].as_str().unwrap_or("call_0").to_owned();
+                        let fallback = data["item_id"]
+                            .as_str()
+                            .and_then(|s| sanitize_bounded(s, 512))
+                            .unwrap_or_else(|| format!("call_{idx}"));
                         (fallback, None)
                     });
                     facts.push(CanonicalEvent::ToolCallDelta {
@@ -688,14 +741,43 @@ impl ResponsesEventMapper {
                     });
                 }
             }
+            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+                self.ensure_started(&mut facts, None, None);
+                let idx = data["output_index"].as_u64().unwrap_or(0) as u32;
+                if !self.seen_tool_args.contains(&idx)
+                    && self.ensure_content(&mut facts, idx, ContentKind::ToolCall)
+                    && let Some(full_args) = data["arguments"]
+                        .as_str()
+                        .or_else(|| data["input"].as_str())
+                    && !full_args.is_empty()
+                {
+                    self.seen_tool_args.insert(idx);
+                    let (cid, name) = self.tool_call_ids.get(&idx).cloned().unwrap_or_else(|| {
+                        let fallback = data["item_id"]
+                            .as_str()
+                            .and_then(|s| sanitize_bounded(s, 512))
+                            .unwrap_or_else(|| format!("call_{idx}"));
+                        (fallback, None)
+                    });
+                    facts.push(CanonicalEvent::ToolCallDelta {
+                        index: idx,
+                        id: cid,
+                        name,
+                        arguments: full_args.to_owned(),
+                    });
+                }
+            }
             "response.completed" | "response.incomplete" => {
                 let resp_obj = &data["response"];
                 let id = resp_obj["id"].as_str();
                 let model = resp_obj["model"].as_str();
                 self.ensure_started(&mut facts, id, model);
-                if let Some(tier) = resp_obj["service_tier"].as_str() {
+                if let Some(tier) = resp_obj["service_tier"]
+                    .as_str()
+                    .and_then(|s| sanitize_bounded(s, 64))
+                {
                     obs.get_or_insert_with(|| ResponseObservation::new("http_sse"))
-                        .service_tier = Some(tier.to_owned());
+                        .service_tier = Some(tier);
                 }
                 if let Some(u) = parse_responses_usage(&resp_obj["usage"]) {
                     facts.push(CanonicalEvent::Usage { usage: u });
@@ -839,20 +921,15 @@ async fn send_failure(
         event: ExecutionEvent::default(),
         observation: obs,
         continuation: None,
-        failure: Some(failure),
+        failure: Some(sanitize_failure(failure)),
     };
     if let Ok(bytes) = ev.encode() {
         let _ = sender.send(bytes).await;
     }
 }
 
-async fn mark_account_ineligible(
-    host: &HostClient,
-    instance_id: &str,
-    auto_sync: bool,
-    account_id: &str,
-    message: &str,
-) {
+/// 推理热路径仅快速更新槽位标红与停用（不在此触发实例自重启，由后台 maintenance 漂移检测安全重同步）
+async fn mark_account_ineligible(host: &HostClient, account_id: &str, message: &str) {
     if let Ok(Some((mut slot, ver))) = get_slot(host, account_id).await {
         slot.eligibility = Eligibility::Ineligible;
         slot.eligibility_error = Some(message.to_owned());
@@ -861,9 +938,6 @@ async fn mark_account_ineligible(
         slot.checked_at_ms = Some(now);
         slot.updated_at_ms = now;
         let _ = put_slot(host, &slot, Some(ver)).await;
-        if auto_sync {
-            let _ = trigger_adapter_resync(host, instance_id).await;
-        }
     }
 }
 
@@ -879,7 +953,6 @@ async fn record_siwc_auth_error(host: &HostClient, account_id: &str, message: &s
 #[allow(clippy::too_many_arguments)]
 pub async fn run_upstream_stream(
     host: HostClient,
-    instance_id: String,
     secret_box: SecretBox,
     jwks_cache: std::sync::Arc<JwksCache>,
     refresh_locks: std::sync::Arc<RefreshLocks>,
@@ -1035,8 +1108,8 @@ pub async fn run_upstream_stream(
     };
 
     let mut initial_obs = ResponseObservation::new("http_sse");
-    initial_obs.http_version = Some(resp.http_version.clone());
-    initial_obs.status_code = Some(resp.status);
+    initial_obs.http_version = Some(sanitize_http_version(&resp.http_version));
+    initial_obs.status_code = Some(resp.status).filter(|s| (100..=599).contains(s));
     initial_obs.request_id = header_string(&resp.headers, "x-request-id");
 
     if !(200..300).contains(&resp.status) {
@@ -1049,8 +1122,6 @@ pub async fn run_upstream_stream(
         if is_ineligible {
             mark_account_ineligible(
                 &host,
-                &instance_id,
-                settings.auto_sync_adapter,
                 &request.account_id,
                 &format!("HTTP {} · {SIWC_NOT_ELIGIBLE_CODE}：{message}", resp.status),
             )
@@ -1103,8 +1174,6 @@ pub async fn run_upstream_stream(
                             if is_ineligible {
                                 mark_account_ineligible(
                                     &host,
-                                    &instance_id,
-                                    settings.auto_sync_adapter,
                                     &request.account_id,
                                     &format!("{SIWC_NOT_ELIGIBLE_CODE}：{}", failure.message),
                                 )
@@ -1133,8 +1202,6 @@ pub async fn run_upstream_stream(
                             if is_ineligible {
                                 mark_account_ineligible(
                                     &host,
-                                    &instance_id,
-                                    settings.auto_sync_adapter,
                                     &request.account_id,
                                     &format!("{SIWC_NOT_ELIGIBLE_CODE}：{}", failure.message),
                                 )
@@ -1307,6 +1374,57 @@ mod tests {
         assert_eq!(v1["input"][0]["content"][0]["type"], "input_audio");
         assert_ne!(v1["prompt_cache_key"], "shared-key");
         assert_ne!(v1["prompt_cache_key"], v2["prompt_cache_key"]);
+    }
+
+    #[test]
+    fn sanitizes_failure_bounds_http_version_and_done_fallback() {
+        let f = sanitize_failure(UpstreamFailure {
+            kind: UpstreamFailureKind::Unavailable,
+            error_type: Some("x".repeat(400)),
+            status: Some(302),
+            retry_after_ms: Some(999_999_999),
+            message: "".into(),
+            code: Some("bad\ncode".into()),
+        });
+        assert!(f.status.is_none());
+        assert_eq!(f.retry_after_ms, Some(24 * 60 * 60 * 1000));
+        assert_eq!(f.error_type.as_deref().map(str::len), Some(256));
+        assert_eq!(f.code.as_deref(), Some("badcode"));
+        assert!(!f.message.is_empty());
+
+        assert_eq!(sanitize_http_version("HTTP/2.0"), "HTTP/2");
+        assert_eq!(sanitize_http_version("weird"), "unknown");
+
+        // Tool call with arguments delivered only in .done (no .delta)
+        let mut parser = SseFrameParser::default();
+        let mut mapper = ResponsesEventMapper::new("gpt-5.4");
+        let stream_bytes = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_3\",\"model\":\"gpt-5.4\",\"service_tier\":\"\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"ping\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"ok\\\":true}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"model\":\"gpt-5.4\"}}\n\n"
+        );
+        let frames = parser.push(stream_bytes.as_bytes());
+        let ev0 = mapper
+            .map_frame(frames[0].clone(), None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert!(ev0.observation.is_none()); // empty service_tier must be ignored
+        let _ = mapper.map_frame(frames[1].clone(), None).ok().unwrap();
+        let ev2 = mapper
+            .map_frame(frames[2].clone(), None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert!(matches!(
+            &ev2.event.facts[0],
+            CanonicalEvent::ToolCallDelta { arguments, .. } if arguments == "{\"ok\":true}"
+        ));
     }
 
     #[test]

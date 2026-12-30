@@ -1,5 +1,24 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.3`：第三轮 CPR `observation`/`failure`/`event` 边界校验与推理热路径解耦
+
+- **问题 / 复核目标**：按用户要求继续排查剩余隐患，逐行核对 CPR `upstream_adapter/{observation,failure,event}.rs` 与 `management/validation.rs` 边界校验逻辑及前端提示条样式。
+- **具体改动与涉及文件**：
+  - [gateway.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/gateway.rs)：
+    - 新增 `sanitize_failure`（约束 `status ∈ [400, 599]`、`code`/`error_type` 去控制字符且 ≤256 字节、`retry_after_ms ≤ 24h`）、`sanitize_http_version`（非法版本回退 `"unknown"`）与 `sanitize_bounded`（净化 `service_tier` ≤64 字节且过滤空串、`Started.id`/`ToolCallDelta.id`/`model`/`name` 去控制字符与限长），杜绝任何畸形上游响应触发 CPR `invalid(sent)` 协议报错；
+    - 补全 `response.function_call_arguments.done` / `response.custom_tool_call_input.done` 兜底，避免上游跳过 `.delta` 而在 `.done` 一次性交付参数时丢失工具参数；
+    - `mark_account_ineligible` 移出推理热路径的实例重载调用，仅 1ms 写槽位标红与停用，避免阻塞故障切号或在 `send_failure` 前触发旧进程 `quiesce()`。
+  - [main.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/main.rs)：
+    - `Runtime` 缓存最近一次 `handle_register_adapter` 注册的 `registered_account_ids` 快照，由后台 `handle_maintenance` 周期做漂移检测并安全触发 `trigger_adapter_resync`。
+  - [style.css](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/style.css) & [App.vue](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/App.vue)：
+    - 优化 `.notice` 提示条内部文本 `flex: 1` 与右侧操作按钮 `.notice-action` 防挤压对齐。
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml`、`backend/Cargo.lock` 升级至 `0.1.3`，新增 `docs/releases/v0.1.3.md`。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，343ms）通过；
+  - 后端：`cargo test --offline`（13 项单测 + 1 项 `host_compatibility`，14/14 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项 / 限制**：
+  - 仍需在真实 CPR `3.70.0` 宿主机安装 `v0.1.3` 包做端到端真实账号实测。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.2`：第二轮协议与安全深度复核（防毁一次性 RT / 音频输入修复 / Prompt Cache 隔离 / OIDC 与会话清理）
 
 - **问题 / 复核目标**：按用户要求继续深度排查，逐行对照 CPR 历史原生 SIWC 实现（`f287348ed~1`）、`sub2api-ranxi2001`、`sub2api-zuchengchen` 与 `CLIProxyAPI` 的请求/认证细节。

@@ -358,7 +358,7 @@ onMounted(() => {
       <span>
         当前插件实例尚未绑定 <b>upstream_adapter（upstream 阶段）</b>，CPR 暂不会把任何流量路由到 SIWC。点击右侧「补全绑定并同步」即可自动添加 OpenAI 上游适配器绑定并热生效。
       </span>
-      <ZButton size="small" type="primary" :loading="pending === 'sync-adapter'" :disabled="!!pending" @click="syncAdapterNow">
+      <ZButton class="notice-action" size="small" type="primary" :loading="pending === 'sync-adapter'" :disabled="!!pending" @click="syncAdapterNow">
         补全绑定并同步
       </ZButton>
     </div>

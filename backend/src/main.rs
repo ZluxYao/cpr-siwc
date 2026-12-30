@@ -41,6 +41,7 @@ use gateway_plugin_sdk::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
+use tokio::sync::RwLock;
 
 struct Runtime {
     instance_id: String,
@@ -48,6 +49,7 @@ struct Runtime {
     secret_box: SecretBox,
     jwks_cache: Arc<JwksCache>,
     refresh_locks: Arc<RefreshLocks>,
+    registered_account_ids: RwLock<Option<Vec<String>>>,
 }
 
 fn management_registration() -> ManagementRegistration {
@@ -379,9 +381,13 @@ async fn handle_management(
 }
 
 async fn handle_register_adapter(
+    rt: &Runtime,
     host: &HostClient,
 ) -> Result<UpstreamAdapterRegistration, PluginFault> {
-    let enabled_ids = list_enabled_account_ids(host).await?;
+    let mut enabled_ids = list_enabled_account_ids(host).await?;
+    enabled_ids.sort();
+    enabled_ids.dedup();
+    *rt.registered_account_ids.write().await = Some(enabled_ids.clone());
     if enabled_ids.is_empty() {
         return Ok(UpstreamAdapterRegistration { adapters: vec![] });
     }
@@ -435,6 +441,17 @@ async fn handle_maintenance(rt: Arc<Runtime>, host: HostClient) -> Result<(), Pl
             .await;
         }
     }
+    // 后台漂移检测：若运行中 403 标红或外部变更导致当前启用集合与上次注册快照不一致，安全触发适配器重同步
+    if settings.auto_sync_adapter
+        && let Some(registered) = rt.registered_account_ids.read().await.clone()
+    {
+        let mut current = list_enabled_account_ids(&host).await?;
+        current.sort();
+        current.dedup();
+        if current != registered {
+            let _ = trigger_adapter_resync(&host, &rt.instance_id).await;
+        }
+    }
     Ok(())
 }
 
@@ -476,9 +493,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secret_box: SecretBox::from_config(enc_key, &hs.instance_id),
         jwks_cache: Arc::new(JwksCache::default()),
         refresh_locks: Arc::new(RefreshLocks::default()),
+        registered_account_ids: RwLock::new(None),
     });
 
     let rt_mgmt = runtime.clone();
+    let rt_reg = runtime.clone();
     let rt_exec = runtime.clone();
     let rt_maint = runtime.clone();
 
@@ -486,9 +505,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .management(management_registration(), move |call| {
             handle_management(rt_mgmt.clone(), call)
         })?
-        .on(methods::UPSTREAM_ADAPTER_REGISTER, move |call| async move {
-            let reg = handle_register_adapter(&call.host).await?;
-            Ok(TypedReply::new(reg))
+        .on(methods::UPSTREAM_ADAPTER_REGISTER, move |call| {
+            let rt = rt_reg.clone();
+            async move {
+                let reg = handle_register_adapter(&rt, &call.host).await?;
+                Ok(TypedReply::new(reg))
+            }
         })?
         .on(methods::UPSTREAM_ADAPTER_EXECUTE, move |call| {
             let rt = rt_exec.clone();
@@ -497,7 +519,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (sender, stream) =
                     ResponseStream::channel(NonZeroUsize::new(64).expect("non-zero"));
                 let host = call.host.clone();
-                let instance_id = rt.instance_id.clone();
                 let secret_box = rt.secret_box.clone();
                 let jwks_cache = rt.jwks_cache.clone();
                 let refresh_locks = rt.refresh_locks.clone();
@@ -506,7 +527,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     gateway::run_upstream_stream(
                         host,
-                        instance_id,
                         secret_box,
                         jwks_cache,
                         refresh_locks,
