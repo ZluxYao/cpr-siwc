@@ -17,8 +17,9 @@
 - [x] `v0.1.5`：修复 CPR 沙箱 iframe 内 `Failed to fetch`（前端改用官方 `window.codexProxyPlugin.request` v2 Bridge）
 - [x] `v0.1.6`：移除冗余 `encryptionKey` 橙色提醒条；全面升级 UI 对齐 `cpr-sentinel`（正常绿/降智红分组着色、彩色套餐档位徽章、5h/7d 配额条与上限刻度/倒计时、代理国旗、分组/订阅/同哨兵名称排序筛选）；授权弹窗支持默认勾选「保存后自动验证并开启 SIWC 通道」
 - [x] `v0.1.7`：修复 CPR 沙箱 iframe 内「复制链接」失败（新增 `execCommand('copy')` 自动降级回退与链接框一键全选）
+- [x] `v0.1.8`：修复弹窗复制链接时焦点陷阱/滚动闪烁，授权及通道热切换改为先局部即时更新再平滑等待热重载刷新
 
 ## 待办 / 后续演进
 
-- [ ] 在真实 CPR `3.70.0` 宿主机升级 `v0.1.7` 包，实测新 UI 展示、一键复制授权链接、单号绑定 SIWC → 自动验证资格 → 开启通道 → Responses 流式推理与计费账本核验
+- [ ] 在真实 CPR `3.70.0` 宿主机升级 `v0.1.8` 包，实测无闪烁复制、一键绑定 SIWC → 自动验证资格 → 开启通道 → Responses 流式推理与计费账本核验
 - [ ] Phase 2：评估并按需补充 SIWC WebSocket 续链（`previous_response_id` 同连接复用）与 `codex_vscode` UA 自动旁路回落原生 Codex OAuth

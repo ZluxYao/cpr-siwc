@@ -1,5 +1,18 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.8`：修复复制链接时弹窗闪烁与授权热重载竞态抖动
+
+- **问题**：用户反馈在 CPR 沙箱 iframe 中点击「复制链接」时界面会一闪一闪，且完成 SIWC 授权后页面偶发错乱。
+- **根因**：
+  1. `clipboard.ts` 在 `document.body` 挂载 `top: -9999px` 的 `<textarea>` 并调用无 `preventScroll` 的 `focus()`，触发 `ZDialog` 焦点陷阱争抢与 CPR 自动伸展 iframe 滚动回弹；
+  2. 授权自动开启通道触发 `syncNonce++` 热重载期间立即调用 `api.bootstrap()` 可能竞态失败。
+- **改动**：
+  - [clipboard.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/clipboard.ts)：回退 `textarea` 改挂于 `[aria-modal="true"]` 内当前视口位置，使用 `focus({ preventScroll: true })` 并在复制后平滑归还焦点；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/App.vue)：`completeAuth`/`toggleAccount` 成功后先本地即时更新槽位与汇总，再经 `reloadBootstrapSettled` 延迟并静默重试刷新；
+  - 版本与发布说明：升级至 `0.1.8`，新增 [v0.1.8.md](file:///Users/zlux/subPlugin/cpr-siwc/docs/releases/v0.1.8.md)。
+- **验证**：`npm run build`、`cargo test --offline`（15/15）、`cargo clippy -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项**：待推送并在真实 CPR 宿主机升级后验证弹窗复制与授权热切稳定性。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.7`：修复 CPR 沙箱 iframe 内「复制链接」失败
 
 - **问题**：CPR 沙箱 iframe 禁止 `navigator.clipboard.writeText`，导致绑定弹窗点击「复制链接」报错。

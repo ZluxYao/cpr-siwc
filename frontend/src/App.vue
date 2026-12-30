@@ -268,6 +268,39 @@ function eligibilityLabel(row: AccountRow): { text: string; tone: string } {
   }
 }
 
+function patchLocalSlot(accountId: string, nextSlot: AccountRow['siwc']) {
+  if (!data.value) return
+  for (const item of data.value.items) {
+    if (item.account.id === accountId) {
+      item.siwc = nextSlot
+      break
+    }
+  }
+  const boundSlots = data.value.items.map(i => i.siwc).filter((s): s is NonNullable<AccountRow['siwc']> => !!s)
+  data.value.summary = {
+    ...data.value.summary,
+    bound: boundSlots.length,
+    enabled: boundSlots.filter(s => s.enabled && s.eligibility !== 'ineligible').length,
+    verified: boundSlots.filter(s => s.eligibility === 'verified').length,
+    ineligible: boundSlots.filter(s => s.eligibility === 'ineligible').length,
+  }
+}
+
+async function reloadBootstrapSettled(delayMs = 0) {
+  if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs))
+  try {
+    data.value = await api.bootstrap()
+    nowMs.value = Date.now()
+  } catch {
+    // Plugin may still be finishing a hot-reload after syncNonce++; retry once quietly.
+    await new Promise(r => setTimeout(r, 900))
+    try {
+      data.value = await api.bootstrap()
+      nowMs.value = Date.now()
+    } catch { /* keep optimistic local snapshot */ }
+  }
+}
+
 async function loadBootstrap(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
@@ -346,8 +379,10 @@ async function submitCallback() {
       autoEnable: auto,
     })
     const email = authRow.value?.account.email || authRow.value?.account.name || ''
+    const acctId = authRow.value?.account.id
+    if (acctId) patchLocalSlot(acctId, res.slot)
     authOpen.value = false
-    await loadBootstrap(true)
+    void reloadBootstrapSettled(res.adapterSynced ? 700 : 150)
     if (res.verifyResult?.eligibility === 'verified') {
       if (res.slot.enabled) {
         notice.value = res.syncError
@@ -395,7 +430,8 @@ async function toggleAccount(row: AccountRow, nextEnabled: boolean) {
   pending.value = `toggle:${row.account.id}`
   try {
     const res = await api.toggle({ accountId: row.account.id, enabled: nextEnabled })
-    await loadBootstrap(true)
+    patchLocalSlot(row.account.id, res.slot)
+    void reloadBootstrapSettled(res.adapterSynced ? 700 : 150)
     const label = row.account.email || row.account.name
     if (res.syncError) {
       notice.value = `已${nextEnabled ? '开启' : '关闭'} ${label} 的 SIWC 通道，但自动同步适配器失败：${res.syncError}（请点击右上角「同步适配器」）。`
