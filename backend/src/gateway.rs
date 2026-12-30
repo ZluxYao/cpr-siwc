@@ -2,7 +2,7 @@
 
 use crate::{
     crypto::SecretBox,
-    host::now_ms,
+    host::{now_ms, trigger_adapter_resync},
     siwc::{
         JwksCache, SIWC_NOT_ELIGIBLE_CODE, SIWC_RESPONSES_URL, ensure_fresh_access_token,
         extract_api_error, read_all_bounded, user_agent_for,
@@ -23,7 +23,7 @@ use gateway_plugin_sdk::{
     client::{HostClient, StreamSender},
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// SIWC 不支持的 19 项通用字段（综合 ranxi2001 / zuchengchen / sub2api-z / CPR 旧版实测清单）
@@ -109,8 +109,11 @@ fn normalize_input_audio(content: &mut [Value]) {
     }
 }
 
-/// 清洗并规范化 Responses 请求体为 SIWC HTTP SSE 格式
-pub fn normalize_siwc_request_body(body: &[u8]) -> Result<Vec<u8>, UpstreamFailure> {
+/// 清洗并规范化 Responses 请求体为 SIWC HTTP SSE 格式，并应用 CPR 路由解析后的目标模型名
+pub fn normalize_siwc_request_body(
+    body: &[u8],
+    upstream_model: Option<&str>,
+) -> Result<Vec<u8>, UpstreamFailure> {
     let mut value: Value = serde_json::from_slice(body).map_err(|_| UpstreamFailure {
         kind: UpstreamFailureKind::InvalidRequest,
         error_type: Some("invalid_request_error".into()),
@@ -143,6 +146,9 @@ pub fn normalize_siwc_request_body(body: &[u8]) -> Result<Vec<u8>, UpstreamFailu
 
     for key in SIWC_UNSUPPORTED_FIELDS {
         payload.remove(*key);
+    }
+    if let Some(model) = upstream_model.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("model".into(), Value::String(model.to_owned()));
     }
     payload.insert("store".into(), Value::Bool(false));
     payload.insert("stream".into(), Value::Bool(true));
@@ -457,8 +463,8 @@ pub struct ResponsesEventMapper {
     fallback_model: String,
     started_id: Option<String>,
     model: Option<String>,
-    added_contents: BTreeSet<u32>,
-    tool_call_ids: std::collections::BTreeMap<u32, (String, Option<String>)>,
+    added_contents: BTreeMap<u32, ContentKind>,
+    tool_call_ids: BTreeMap<u32, (String, Option<String>)>,
     completed: bool,
 }
 
@@ -469,8 +475,8 @@ impl ResponsesEventMapper {
             fallback_model: upstream_model.to_owned(),
             started_id: None,
             model: Some(upstream_model.to_owned()),
-            added_contents: BTreeSet::new(),
-            tool_call_ids: std::collections::BTreeMap::new(),
+            added_contents: BTreeMap::new(),
+            tool_call_ids: BTreeMap::new(),
             completed: false,
         }
     }
@@ -501,9 +507,20 @@ impl ResponsesEventMapper {
         }
     }
 
-    fn ensure_content(&mut self, facts: &mut Vec<CanonicalEvent>, index: u32, kind: ContentKind) {
-        if self.added_contents.insert(index) {
-            facts.push(CanonicalEvent::ContentAdded { index, kind });
+    /// 保证目标 `index` 已以相同 `ContentKind` 注册；若冲突则返回 `false` 防止触发 CPR 序列校验断流
+    fn ensure_content(
+        &mut self,
+        facts: &mut Vec<CanonicalEvent>,
+        index: u32,
+        kind: ContentKind,
+    ) -> bool {
+        match self.added_contents.get(&index) {
+            Some(existing) => *existing == kind,
+            None => {
+                self.added_contents.insert(index, kind);
+                facts.push(CanonicalEvent::ContentAdded { index, kind });
+                true
+            }
         }
     }
 
@@ -582,7 +599,12 @@ impl ResponsesEventMapper {
                 let idx = data["output_index"].as_u64().unwrap_or(0) as u32;
                 let item = &data["item"];
                 match item["type"].as_str().unwrap_or_default() {
-                    "reasoning" => self.ensure_content(&mut facts, idx, ContentKind::Reasoning),
+                    "reasoning" => {
+                        self.ensure_content(&mut facts, idx, ContentKind::Reasoning);
+                    }
+                    "message" => {
+                        self.ensure_content(&mut facts, idx, ContentKind::Text);
+                    }
                     "function_call" | "custom_tool_call" => {
                         let cid = item["call_id"]
                             .as_str()
@@ -590,17 +612,29 @@ impl ResponsesEventMapper {
                             .unwrap_or("call_0")
                             .to_owned();
                         let name = item["name"].as_str().map(str::to_owned);
-                        self.tool_call_ids.insert(idx, (cid, name));
-                        self.ensure_content(&mut facts, idx, ContentKind::ToolCall);
+                        self.tool_call_ids.insert(idx, (cid.clone(), name.clone()));
+                        if self.ensure_content(&mut facts, idx, ContentKind::ToolCall) {
+                            let initial_args = item["arguments"]
+                                .as_str()
+                                .or_else(|| item["input"].as_str())
+                                .unwrap_or_default()
+                                .to_owned();
+                            facts.push(CanonicalEvent::ToolCallDelta {
+                                index: idx,
+                                id: cid,
+                                name,
+                                arguments: initial_args,
+                            });
+                        }
                     }
-                    _ => self.ensure_content(&mut facts, idx, ContentKind::Text),
+                    _ => {}
                 }
             }
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 self.ensure_started(&mut facts, None, None);
                 let idx = data["output_index"].as_u64().unwrap_or(0) as u32;
-                self.ensure_content(&mut facts, idx, ContentKind::Text);
-                if let Some(delta) = data["delta"].as_str()
+                if self.ensure_content(&mut facts, idx, ContentKind::Text)
+                    && let Some(delta) = data["delta"].as_str()
                     && !delta.is_empty()
                 {
                     facts.push(CanonicalEvent::TextDelta {
@@ -612,8 +646,8 @@ impl ResponsesEventMapper {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.ensure_started(&mut facts, None, None);
                 let idx = data["output_index"].as_u64().unwrap_or(0) as u32;
-                self.ensure_content(&mut facts, idx, ContentKind::Reasoning);
-                if let Some(delta) = data["delta"].as_str()
+                if self.ensure_content(&mut facts, idx, ContentKind::Reasoning)
+                    && let Some(delta) = data["delta"].as_str()
                     && !delta.is_empty()
                 {
                     facts.push(CanonicalEvent::ReasoningDelta {
@@ -625,8 +659,10 @@ impl ResponsesEventMapper {
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.ensure_started(&mut facts, None, None);
                 let idx = data["output_index"].as_u64().unwrap_or(0) as u32;
-                self.ensure_content(&mut facts, idx, ContentKind::ToolCall);
-                if let Some(delta) = data["delta"].as_str() {
+                if self.ensure_content(&mut facts, idx, ContentKind::ToolCall)
+                    && let Some(delta) = data["delta"].as_str()
+                    && !delta.is_empty()
+                {
                     let (cid, name) = self.tool_call_ids.get(&idx).cloned().unwrap_or_else(|| {
                         let fallback = data["item_id"].as_str().unwrap_or("call_0").to_owned();
                         (fallback, None)
@@ -752,7 +788,8 @@ fn classify_error_code(
     }
     match status {
         Some(400 | 422) => UpstreamFailureKind::InvalidRequest,
-        Some(401) => UpstreamFailureKind::Unauthorized,
+        // SIWC 401 不返回 Unauthorized，避免 CPR 误将底层健康的 Codex OAuth 账号标记为 CredentialExpired
+        Some(401) => UpstreamFailureKind::Unavailable,
         Some(403) => UpstreamFailureKind::PermissionDenied,
         Some(429) => UpstreamFailureKind::RateLimited,
         Some(408 | 504) => UpstreamFailureKind::Timeout,
@@ -796,7 +833,13 @@ async fn send_failure(
     }
 }
 
-async fn mark_account_ineligible(host: &HostClient, account_id: &str, message: &str) {
+async fn mark_account_ineligible(
+    host: &HostClient,
+    instance_id: &str,
+    auto_sync: bool,
+    account_id: &str,
+    message: &str,
+) {
     if let Ok(Some((mut slot, ver))) = get_slot(host, account_id).await {
         slot.eligibility = Eligibility::Ineligible;
         slot.eligibility_error = Some(message.to_owned());
@@ -805,6 +848,17 @@ async fn mark_account_ineligible(host: &HostClient, account_id: &str, message: &
         slot.checked_at_ms = Some(now);
         slot.updated_at_ms = now;
         let _ = put_slot(host, &slot, Some(ver)).await;
+        if auto_sync {
+            let _ = trigger_adapter_resync(host, instance_id).await;
+        }
+    }
+}
+
+async fn record_siwc_auth_error(host: &HostClient, account_id: &str, message: &str) {
+    if let Ok(Some((mut slot, ver))) = get_slot(host, account_id).await {
+        slot.last_refresh_error = Some(message.to_owned());
+        slot.updated_at_ms = now_ms();
+        let _ = put_slot(host, &slot, Some(ver)).await;
     }
 }
 
@@ -812,6 +866,7 @@ async fn mark_account_ineligible(host: &HostClient, account_id: &str, message: &
 #[allow(clippy::too_many_arguments)]
 pub async fn run_upstream_stream(
     host: HostClient,
+    instance_id: String,
     secret_box: SecretBox,
     jwks_cache: std::sync::Arc<JwksCache>,
     refresh_locks: std::sync::Arc<RefreshLocks>,
@@ -820,7 +875,7 @@ pub async fn run_upstream_stream(
     raw_body: Vec<u8>,
     sender: StreamSender,
 ) {
-    let normalized = match normalize_siwc_request_body(&raw_body) {
+    let normalized = match normalize_siwc_request_body(&raw_body, Some(&request.upstream_model)) {
         Ok(b) => b,
         Err(failure) => {
             send_failure(&sender, failure, None).await;
@@ -828,7 +883,7 @@ pub async fn run_upstream_stream(
         }
     };
 
-    let (slot, tokens) = match ensure_fresh_access_token(
+    let (mut slot, mut tokens) = match ensure_fresh_access_token(
         &host,
         &secret_box,
         &jwks_cache,
@@ -842,12 +897,13 @@ pub async fn run_upstream_stream(
     {
         Ok(pair) => pair,
         Err(err) => {
+            // send_state 为 NotSent，不标记底层 OA 账号故障，让 CPR 安全切换其他账号
             send_failure(
                 &sender,
                 UpstreamFailure {
-                    kind: UpstreamFailureKind::Unauthorized,
+                    kind: UpstreamFailureKind::Unavailable,
                     error_type: Some("authentication_error".into()),
-                    status: Some(401),
+                    status: Some(503),
                     retry_after_ms: None,
                     message: err.message,
                     code: Some("siwc_token_unavailable".into()),
@@ -859,38 +915,99 @@ pub async fn run_upstream_stream(
         }
     };
 
-    let headers = build_siwc_headers(&tokens.access_token, &slot.agent_name, &request.headers);
-    let mut resp = match host
-        .account_http(
-            AccountHttpRequest {
-                account_id: request.account_id.clone(),
-                credential_revision: request.credential_revision,
-                request: HttpRequest {
-                    method: "POST".into(),
-                    url: SIWC_RESPONSES_URL.into(),
-                    headers,
-                },
+    if !slot.enabled || slot.eligibility == Eligibility::Ineligible {
+        send_failure(
+            &sender,
+            UpstreamFailure {
+                kind: UpstreamFailureKind::Unavailable,
+                error_type: Some("permission_error".into()),
+                status: Some(503),
+                retry_after_ms: None,
+                message: "该账号的 SIWC 通道已停用或资格不可用，等待适配器同步后回落原生 OA".into(),
+                code: Some("siwc_slot_disabled".into()),
             },
-            normalized,
+            None,
         )
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            send_failure(
-                &sender,
-                UpstreamFailure {
-                    kind: UpstreamFailureKind::Unavailable,
-                    error_type: None,
-                    status: None,
-                    retry_after_ms: None,
-                    message: format!("SIWC 上游连接失败：{}", err.message),
-                    code: Some("siwc_transport_error".into()),
-                },
-                None,
-            )
-            .await;
-            return;
+        .await;
+        return;
+    }
+
+    let mut resp = {
+        let mut attempt = 0u8;
+        loop {
+            let headers =
+                build_siwc_headers(&tokens.access_token, &slot.agent_name, &request.headers);
+            match host
+                .account_http(
+                    AccountHttpRequest {
+                        account_id: request.account_id.clone(),
+                        credential_revision: request.credential_revision,
+                        request: HttpRequest {
+                            method: "POST".into(),
+                            url: SIWC_RESPONSES_URL.into(),
+                            headers,
+                        },
+                    },
+                    normalized.clone(),
+                )
+                .await
+            {
+                Ok(mut r) if r.status == 401 && attempt == 0 => {
+                    let _ = r.body.close().await;
+                    attempt = 1;
+                    match ensure_fresh_access_token(
+                        &host,
+                        &secret_box,
+                        &jwks_cache,
+                        &refresh_locks,
+                        &settings,
+                        &request.account_id,
+                        request.credential_revision,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok((next_slot, next_tokens)) => {
+                            slot = next_slot;
+                            tokens = next_tokens;
+                            continue;
+                        }
+                        Err(err) => {
+                            send_failure(
+                                &sender,
+                                UpstreamFailure {
+                                    kind: UpstreamFailureKind::Unavailable,
+                                    error_type: Some("authentication_error".into()),
+                                    status: Some(401),
+                                    retry_after_ms: None,
+                                    message: format!("SIWC 401 后强刷令牌失败：{}", err.message),
+                                    code: Some("siwc_auth_rejected".into()),
+                                },
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Ok(r) => break r,
+                Err(err) => {
+                    send_failure(
+                        &sender,
+                        UpstreamFailure {
+                            kind: UpstreamFailureKind::Unavailable,
+                            error_type: None,
+                            status: None,
+                            retry_after_ms: None,
+                            message: format!("SIWC 上游连接失败：{}", err.message),
+                            code: Some("siwc_transport_error".into()),
+                        },
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
     };
 
@@ -910,8 +1027,17 @@ pub async fn run_upstream_stream(
         if is_ineligible {
             mark_account_ineligible(
                 &host,
+                &instance_id,
+                settings.auto_sync_adapter,
                 &request.account_id,
                 &format!("HTTP {} · {SIWC_NOT_ELIGIBLE_CODE}：{message}", resp.status),
+            )
+            .await;
+        } else if resp.status == 401 {
+            record_siwc_auth_error(
+                &host,
+                &request.account_id,
+                &format!("HTTP 401（强刷重试后仍被拒绝）：{message}"),
             )
             .await;
         }
@@ -955,6 +1081,8 @@ pub async fn run_upstream_stream(
                             if is_ineligible {
                                 mark_account_ineligible(
                                     &host,
+                                    &instance_id,
+                                    settings.auto_sync_adapter,
                                     &request.account_id,
                                     &format!("{SIWC_NOT_ELIGIBLE_CODE}：{}", failure.message),
                                 )
@@ -983,6 +1111,8 @@ pub async fn run_upstream_stream(
                             if is_ineligible {
                                 mark_account_ineligible(
                                     &host,
+                                    &instance_id,
+                                    settings.auto_sync_adapter,
                                     &request.account_id,
                                     &format!("{SIWC_NOT_ELIGIBLE_CODE}：{}", failure.message),
                                 )
@@ -1054,10 +1184,12 @@ mod tests {
                 { "type": "web_search" }
             ]
         });
-        let out_bytes = normalize_siwc_request_body(&serde_json::to_vec(&raw).unwrap())
-            .ok()
-            .unwrap();
+        let out_bytes =
+            normalize_siwc_request_body(&serde_json::to_vec(&raw).unwrap(), Some("gpt-5.4-codex"))
+                .ok()
+                .unwrap();
         let out: Value = serde_json::from_slice(&out_bytes).unwrap();
+        assert_eq!(out["model"], "gpt-5.4-codex");
         assert_eq!(out["store"], false);
         assert_eq!(out["stream"], true);
         assert!(out.get("temperature").is_none());
@@ -1147,5 +1279,52 @@ mod tests {
             .unwrap();
         assert_eq!(ev4.event.facts.len(), 2); // Usage + Completed
         assert!(mapper.is_completed());
+    }
+
+    #[test]
+    fn maps_function_call_initial_name_and_ignores_web_search_content_kind() {
+        let mut parser = SseFrameParser::default();
+        let mut mapper = ResponsesEventMapper::new("gpt-5.4");
+        let stream_bytes = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5.4\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5.4\"}}\n\n"
+        );
+        let frames = parser.push(stream_bytes.as_bytes());
+        assert_eq!(frames.len(), 4);
+        let _ = mapper.map_frame(frames[0].clone(), None).ok().unwrap();
+        let ev_ws = mapper
+            .map_frame(frames[1].clone(), None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert!(ev_ws.event.facts.is_empty());
+        let ev_fn = mapper
+            .map_frame(frames[2].clone(), None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(ev_fn.event.facts.len(), 2); // ContentAdded(ToolCall) + initial ToolCallDelta(name)
+        assert!(matches!(
+            &ev_fn.event.facts[1],
+            CanonicalEvent::ToolCallDelta { id, name, .. } if id == "call_1" && name.as_deref() == Some("lookup")
+        ));
+        let ev_done = mapper
+            .map_frame(frames[3].clone(), None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert!(matches!(
+            &ev_done.event.facts[0],
+            CanonicalEvent::Completed {
+                reason: FinishReason::ToolCall,
+                ..
+            }
+        ));
     }
 }

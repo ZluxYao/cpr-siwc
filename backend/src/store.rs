@@ -32,7 +32,6 @@ pub struct PluginSettings {
     pub default_agent_name: String,
     pub verify_model: String,
     pub refresh_lead_seconds: u64,
-    pub bypass_codex_vscode_ua: bool,
     pub auto_sync_adapter: bool,
 }
 
@@ -42,7 +41,6 @@ impl Default for PluginSettings {
             default_agent_name: "CPR-SIWC".into(),
             verify_model: "gpt-5.4-mini".into(),
             refresh_lead_seconds: 600,
-            bypass_codex_vscode_ua: true,
             auto_sync_adapter: true,
         }
     }

@@ -8,7 +8,10 @@ mod store;
 
 use crate::{
     crypto::SecretBox,
-    host::{auth_runtime, fault, list_openai_oauth_accounts, now_ms, trigger_adapter_resync},
+    host::{
+        auth_runtime, fault, has_upstream_binding, list_openai_oauth_accounts, now_ms,
+        trigger_adapter_resync,
+    },
     siwc::{
         JwksCache, SIWC_RESPONSES_URL, begin_authorization, complete_authorization,
         ensure_fresh_access_token, verify_eligibility,
@@ -152,11 +155,13 @@ async fn handle_management(
 
                 // 残留在插件里但 CPR 中已删除的孤儿 SIWC 槽位计数
                 let orphan_ids: Vec<String> = slot_map.into_keys().collect();
+                let upstream_bound = has_upstream_binding(h, &rt.instance_id).await;
 
                 Ok(json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "instanceId": rt.instance_id,
                     "hasCustomEncryptionKey": rt.secret_box.has_custom_key,
+                    "hasUpstreamBinding": upstream_bound,
                     "responsesEndpoint": SIWC_RESPONSES_URL,
                     "settings": settings,
                     "summary": {
@@ -305,6 +310,11 @@ async fn handle_management(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| fault("缺少 accountId"))?;
                 let runtime = auth_runtime(h, account_id).await?;
+                if !runtime.enabled {
+                    return Err(fault(
+                        "该 OpenAI 账号在 CPR 中处于停用状态，请先在 CPR 启用该账号后再刷新 SIWC 令牌",
+                    ));
+                }
                 let settings = load_settings(h, &rt.default_agent_from_cfg).await?;
                 let (slot, _) = ensure_fresh_access_token(
                     h,
@@ -345,8 +355,9 @@ async fn handle_management(
                 }))
             }
             ("POST", "api/adapter/sync") => {
-                let rev = trigger_adapter_resync(h, &rt.instance_id).await?;
+                // 先读出已启用账号列表，再触发实例配置递增，避免重载期间对旧进程做额外状态回调
                 let enabled_ids = list_enabled_account_ids(h).await?;
+                let rev = trigger_adapter_resync(h, &rt.instance_id).await?;
                 Ok(json!({
                     "ok": true,
                     "configRevision": rev,
@@ -482,6 +493,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (sender, stream) =
                     ResponseStream::channel(NonZeroUsize::new(64).expect("non-zero"));
                 let host = call.host.clone();
+                let instance_id = rt.instance_id.clone();
                 let secret_box = rt.secret_box.clone();
                 let jwks_cache = rt.jwks_cache.clone();
                 let refresh_locks = rt.refresh_locks.clone();
@@ -490,6 +502,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     gateway::run_upstream_stream(
                         host,
+                        instance_id,
                         secret_box,
                         jwks_cache,
                         refresh_locks,

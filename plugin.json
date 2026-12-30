@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "cpr-siwc",
   "displayName": "CPR SIWC 双授权",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "为 CPR 内置 OpenAI OAuth 账号挂载 Sign in with ChatGPT (SIWC) 双授权：OA 保留额度与套餐同步，SIWC 独立加密托管并经 upstream_adapter 转发 Responses 推理",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.70.0-rc.4, <=3.70.0" },

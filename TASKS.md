@@ -10,7 +10,9 @@
 - [x] 构建 Vue 3 + `@codex-proxy/ui` 管理界面（浅/深色联动、KPI 概览与状态筛选、双授权一键通道开关、绑定/重授权向导弹窗、资格验证、手动刷新、解绑确认与插件设置）
 - [x] 配置打包脚本（`scripts/package.sh`、`scripts/verify_artifact.py`）与 GitHub Actions `x86_64-unknown-linux-gnu` 自动发布流水线
 
+- [x] `v0.1.1`：对照 CPR `3.70.0` 宿主源码深度复核并修复 8 项隐患（分页与代理名对齐、缺失 `upstream` 绑定自动检测与一键补全、`upstream_model` 覆写、SIWC 401 强刷重试与 OA 故障隔离、SSE `ContentKind` 强校验、`verify_eligibility` 流内错误识别、停用账号提示、前端 verified 筛选与死字段清理）
+
 ## 待办 / 后续演进
 
-- [ ] 在真实 CPR `3.70.0` 宿主机安装 `v0.1.0` 包并配置 `encryptionKey`，实测单号绑定 SIWC → 资格验证 → 开启通道 → Responses 流式推理与计费账本核验
+- [ ] 在真实 CPR `3.70.0` 宿主机安装 `v0.1.1` 包并配置 `encryptionKey`，实测单号绑定 SIWC → 资格验证 → 开启通道 → Responses 流式推理与计费账本核验
 - [ ] Phase 2：评估并按需补充 SIWC WebSocket 续链（`previous_response_id` 同连接复用）与 `codex_vscode` UA 自动旁路回落原生 Codex OAuth

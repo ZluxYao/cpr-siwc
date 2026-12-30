@@ -1,5 +1,34 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.1`：逐项对照 CPR `3.70.0` 宿主合同复核并修复 8 项关键缺陷
+
+- **问题 / 复核目标**：按用户要求对 `v0.1.0` 代码逐行对照 `codex-proxy-rs` 3.70.0 源码（`gateway-api`、`gateway-plugin/runtime`、`gateway-core`、`providers/openai`）排查潜在运行期缺陷。
+- **具体改动与涉及文件**：
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/host.rs)：
+    - 修复分页总数读取（对齐 `data.page.totalPages` / `data.page.total`，解决超过 100 账号截断）；
+    - 修复出口代理名读取（对齐 `outboundProxySummary.name` / `outboundProxyEndpoint`，解决配了代理仍显示「直连出口」）；
+    - 新增 `has_upstream_binding` 检测，并在 `trigger_adapter_resync` 中自动补全缺失的 `personal.cpr-siwc.upstream-adapter`（`stage: "upstream"`, `failurePolicy: "reject"`, `providerIds: ["openai"]`）绑定，避免装完插件却无流量命中 SIWC。
+  - [gateway.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/gateway.rs)：
+    - `normalize_siwc_request_body` 强制覆写 `payload["model"] = request.upstream_model`，支持 CPR 模型别名映射路由；
+    - 推理前校验槽位 `enabled && eligibility != Ineligible`，防 403 窗口期无效请求；
+    - HTTP 401 先自动单飞强刷 SIWC Token 重试一次；仍失败时记录 SIWC 侧错误并返回 `Unavailable`（不返回 `Unauthorized`，避免 CPR `SelectedConnection::record_failure` 误将底层健康的 Codex OAuth 账号标死成 `CredentialExpired`）；
+    - 命中 `subscription_sharing_user_not_eligible` 标红并自动触发适配器同步；
+    - `ResponsesEventMapper` 改用 `BTreeMap<u32, ContentKind>` 校验内容类型一致性，忽略 `web_search_call` 等非文本项，为 `function_call`/`custom_tool_call` 首帧发出名称声明，支持 `response.refusal.delta`。
+  - [siwc.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/siwc.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/main.rs)：
+    - 绑定兑换、资格验证、手动刷新前检查 `runtime.enabled`，对 CPR 停用账号给出明确中文提示；
+    - `verify_eligibility` 改为增量解析 SSE 流（上限 64KB，准确识别 200 流内 `response.failed`/`error` 与 403，且支持 401 自动强刷重试一次）；
+    - `api/bootstrap` 返回 `hasUpstreamBinding`；`api/adapter/sync` 改为先读启用列表再触发重载，消除旧进程 `quiesce()` 竞态。
+  - [store.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/store.rs)、[types.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/types.ts)、[App.vue](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/App.vue)：
+    - 修复「资格验证通过」KPI 卡片误绑定到 `bound` 筛选的缺陷，新增 `verified` 筛选项；
+    - 新增缺失 `upstream` 绑定提示条与一键「补全绑定并同步」按钮；
+    - 移除未生效的 `bypassCodexVscodeUa` 死配置字段。
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml`、`backend/Cargo.lock` 升级至 `0.1.1`，新增 `docs/releases/v0.1.1.md`。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，358ms，`dist/app.js` 148.24 kB / `dist/app.css` 96.45 kB）通过；
+  - 后端：`cargo test --offline`（10 项单测 + 1 项 `host_compatibility`，11/11 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项 / 限制**：
+  - 仍需在真实 CPR `3.70.0` 宿主机安装 `v0.1.1` 包做真实 OpenAI SIWC 账号端到端绑定、验证、热切换与流式推理实测。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.0`：初始化独立双授权 SIWC 插件（上游适配器 v5 + 加密槽位 + 管理界面）
 
 - **需求**：在不对 `codex-proxy-rs` 本体和 `cpr-sentinel` 做入侵改动的前提下，新建独立插件 `cpr-siwc`，为 CPR 现有 OpenAI OAuth 账号提供「OA 保留查额度/套餐 + SIWC 独立加密托管转发 `/v1/responses`」双授权能力。

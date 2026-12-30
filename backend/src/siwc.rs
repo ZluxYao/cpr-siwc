@@ -438,6 +438,11 @@ pub async fn complete_authorization(
         String::from_utf8(verifier_bytes).map_err(|_| fault("PKCE verifier 解码失败"))?;
 
     let runtime = auth_runtime(host, &session.account_id).await?;
+    if !runtime.enabled {
+        return Err(fault(
+            "该 OpenAI 账号在 CPR 中处于停用状态，宿主不允许借用停用账号的出口代理发起网络请求；请先在 CPR 启用该账号后再完成 SIWC 绑定",
+        ));
+    }
     let form = form_encode(&[
         ("grant_type", "authorization_code"),
         ("client_id", &parsed.client_id),
@@ -725,7 +730,7 @@ pub struct VerifyEligibilityResult {
     pub slot: crate::store::SiwcSlotPublicView,
 }
 
-/// 发起一次极轻量 SIWC 资格验证请求，确认账号能否通过 `https://api.openai.com/v1/responses`（非 403）
+/// 发起一次极轻量 SIWC 资格验证请求，确认账号能否通过 `https://api.openai.com/v1/responses`（非 403 且流内无拒绝错误）
 pub async fn verify_eligibility(
     host: &HostClient,
     secret_box: &SecretBox,
@@ -736,7 +741,12 @@ pub async fn verify_eligibility(
     model_override: Option<&str>,
 ) -> Result<VerifyEligibilityResult, PluginFault> {
     let runtime = auth_runtime(host, account_id).await?;
-    let (mut slot, tokens) = ensure_fresh_access_token(
+    if !runtime.enabled {
+        return Err(fault(
+            "该 OpenAI 账号在 CPR 中处于停用状态，请先在 CPR 启用该账号后再验证 SIWC 资格",
+        ));
+    }
+    let (mut slot, mut tokens) = ensure_fresh_access_token(
         host,
         secret_box,
         jwks_cache,
@@ -760,35 +770,59 @@ pub async fn verify_eligibility(
     }))
     .unwrap();
 
-    let mut resp = host
-        .account_http(
-            AccountHttpRequest {
-                account_id: account_id.to_owned(),
-                credential_revision: runtime.credential_revision,
-                request: HttpRequest {
-                    method: "POST".into(),
-                    url: SIWC_RESPONSES_URL.into(),
-                    headers: vec![
-                        (
-                            "authorization".into(),
-                            format!("Bearer {}", tokens.access_token).into_bytes(),
-                        ),
-                        ("content-type".into(), b"application/json".to_vec()),
-                        ("accept".into(), b"text/event-stream".to_vec()),
-                        (
-                            "user-agent".into(),
-                            user_agent_for(&slot.agent_name).into_bytes(),
-                        ),
-                        (
-                            "x-client-request-id".into(),
-                            Uuid::new_v4().to_string().into_bytes(),
-                        ),
-                    ],
-                },
-            },
-            body,
-        )
-        .await?;
+    let mut resp = {
+        let mut attempt = 0u8;
+        loop {
+            let mut r = host
+                .account_http(
+                    AccountHttpRequest {
+                        account_id: account_id.to_owned(),
+                        credential_revision: runtime.credential_revision,
+                        request: HttpRequest {
+                            method: "POST".into(),
+                            url: SIWC_RESPONSES_URL.into(),
+                            headers: vec![
+                                (
+                                    "authorization".into(),
+                                    format!("Bearer {}", tokens.access_token).into_bytes(),
+                                ),
+                                ("content-type".into(), b"application/json".to_vec()),
+                                ("accept".into(), b"text/event-stream".to_vec()),
+                                (
+                                    "user-agent".into(),
+                                    user_agent_for(&slot.agent_name).into_bytes(),
+                                ),
+                                (
+                                    "x-client-request-id".into(),
+                                    Uuid::new_v4().to_string().into_bytes(),
+                                ),
+                            ],
+                        },
+                    },
+                    body.clone(),
+                )
+                .await?;
+            if r.status == 401 && attempt == 0 {
+                let _ = r.body.close().await;
+                attempt = 1;
+                let (next_slot, next_tokens) = ensure_fresh_access_token(
+                    host,
+                    secret_box,
+                    jwks_cache,
+                    refresh_locks,
+                    settings,
+                    account_id,
+                    runtime.credential_revision,
+                    true,
+                )
+                .await?;
+                slot = next_slot;
+                tokens = next_tokens;
+                continue;
+            }
+            break r;
+        }
+    };
 
     let status = resp.status;
     let now = now_ms();
@@ -797,26 +831,81 @@ pub async fn verify_eligibility(
         .ok_or_else(|| fault("SIWC 账号槽位不存在"))?;
 
     if (200..300).contains(&status) {
-        // 读首块确认流可达即立即关闭，节省消耗
-        let first_chunk = resp.body.read().await?;
+        // 增量读取 SSE 直到收到首个文本输出或完成事件即提前关闭，防止漏掉 200 流内 response.failed / error
+        let mut parser = crate::gateway::SseFrameParser::default();
+        let mut read_bytes = 0usize;
+        let mut stream_err: Option<(bool, String)> = None;
+        let mut saw_positive = false;
+        while read_bytes < 64 * 1024 {
+            let Some(chunk) = resp.body.read().await? else {
+                break;
+            };
+            read_bytes += chunk.len();
+            for frame in parser.push(&chunk) {
+                if frame.data.trim() == "[DONE]" {
+                    saw_positive = true;
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&frame.data) {
+                    let ev = frame
+                        .event
+                        .as_deref()
+                        .or_else(|| v["type"].as_str())
+                        .unwrap_or_default();
+                    if ev == "error" || ev == "response.failed" {
+                        let raw_text = frame.data.as_str();
+                        let err_obj = if ev == "response.failed" {
+                            &v["response"]["error"]
+                        } else if v["error"].is_object() {
+                            &v["error"]
+                        } else {
+                            &v
+                        };
+                        let code = err_obj["code"]
+                            .as_str()
+                            .or_else(|| err_obj["type"].as_str())
+                            .unwrap_or_default();
+                        let msg = err_obj["message"]
+                            .as_str()
+                            .unwrap_or("上游流返回失败事件")
+                            .to_owned();
+                        let is_ineligible = code == SIWC_NOT_ELIGIBLE_CODE
+                            || raw_text.contains(SIWC_NOT_ELIGIBLE_CODE);
+                        stream_err = Some((is_ineligible, format!("{code}：{msg}")));
+                        break;
+                    }
+                    if matches!(
+                        ev,
+                        "response.output_text.delta"
+                            | "response.reasoning_summary_text.delta"
+                            | "response.completed"
+                    ) {
+                        saw_positive = true;
+                        break;
+                    }
+                }
+            }
+            if stream_err.is_some() || saw_positive {
+                break;
+            }
+        }
         let _ = resp.body.close().await;
-        let preview = first_chunk
-            .as_deref()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        if preview.contains(SIWC_NOT_ELIGIBLE_CODE) {
-            slot.eligibility = Eligibility::Ineligible;
-            slot.eligibility_error = Some(format!(
-                "{SIWC_NOT_ELIGIBLE_CODE}：OpenAI 拒绝了该账号的 SIWC 订阅共享资格"
-            ));
-            slot.enabled = false;
+
+        if let Some((is_ineligible, detail)) = stream_err {
+            if is_ineligible {
+                slot.eligibility = Eligibility::Ineligible;
+                slot.eligibility_error = Some(format!("{SIWC_NOT_ELIGIBLE_CODE}：{detail}"));
+                slot.enabled = false;
+            } else {
+                slot.eligibility_error = Some(format!("流内错误：{detail}"));
+            }
             slot.checked_at_ms = Some(now);
             slot.updated_at_ms = now;
             put_slot(host, &slot, Some(ver)).await?;
             return Ok(VerifyEligibilityResult {
-                eligibility: Eligibility::Ineligible,
+                eligibility: slot.eligibility,
                 status_code: status,
-                message: slot.eligibility_error.clone().unwrap_or_default(),
+                message: slot.eligibility_error.clone().unwrap_or(detail),
                 slot: slot.public_view(),
             });
         }

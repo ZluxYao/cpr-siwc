@@ -27,7 +27,7 @@ const notice = ref('')
 const error = ref('')
 
 const keyword = ref('')
-const filterMode = ref<'all' | 'enabled' | 'bound' | 'unbound' | 'ineligible'>('all')
+const filterMode = ref<'all' | 'enabled' | 'bound' | 'verified' | 'unbound' | 'ineligible'>('all')
 
 // Bind / Reauth modal
 const authOpen = ref(false)
@@ -45,7 +45,6 @@ const settingsDraft = ref<PluginSettings>({
   defaultAgentName: 'CPR-SIWC',
   verifyModel: 'gpt-5.4-mini',
   refreshLeadSeconds: 600,
-  bypassCodexVscodeUa: true,
   autoSyncAdapter: true,
 })
 const settingsRefreshInput = ref('600')
@@ -62,6 +61,7 @@ const filteredRows = computed(() => {
   return rows.filter(r => {
     if (filterMode.value === 'enabled' && !(r.siwc?.enabled && r.siwc.eligibility !== 'ineligible')) return false
     if (filterMode.value === 'bound' && !r.siwc) return false
+    if (filterMode.value === 'verified' && r.siwc?.eligibility !== 'verified') return false
     if (filterMode.value === 'unbound' && r.siwc) return false
     if (filterMode.value === 'ineligible' && r.siwc?.eligibility !== 'ineligible') return false
     if (!kw) return true
@@ -288,7 +288,6 @@ function openSettings() {
     defaultAgentName: cur?.defaultAgentName || 'CPR-SIWC',
     verifyModel: cur?.verifyModel || 'gpt-5.4-mini',
     refreshLeadSeconds: cur?.refreshLeadSeconds ?? 600,
-    bypassCodexVscodeUa: cur?.bypassCodexVscodeUa ?? true,
     autoSyncAdapter: cur?.autoSyncAdapter ?? true,
   }
   settingsRefreshInput.value = String(settingsDraft.value.refreshLeadSeconds)
@@ -354,6 +353,16 @@ onMounted(() => {
       </div>
     </header>
 
+    <div v-if="data && !data.hasUpstreamBinding" class="notice tone-warning" role="status">
+      <ShieldAlert :size="16" />
+      <span>
+        当前插件实例尚未绑定 <b>upstream_adapter（upstream 阶段）</b>，CPR 暂不会把任何流量路由到 SIWC。点击右侧「补全绑定并同步」即可自动添加 OpenAI 上游适配器绑定并热生效。
+      </span>
+      <ZButton size="small" type="primary" :loading="pending === 'sync-adapter'" :disabled="!!pending" @click="syncAdapterNow">
+        补全绑定并同步
+      </ZButton>
+    </div>
+
     <div v-if="data && !data.hasCustomEncryptionKey" class="notice tone-warning" role="status">
       <ShieldAlert :size="16" />
       <span>
@@ -389,7 +398,7 @@ onMounted(() => {
         <strong class="kpi-val tone-teal">{{ data.summary.enabled }}</strong>
         <span class="kpi-sub">推理走 api.openai.com/v1</span>
       </button>
-      <button type="button" class="kpi-card" :class="{ active: filterMode === 'bound' }" @click="filterMode = 'bound'">
+      <button type="button" class="kpi-card" :class="{ active: filterMode === 'verified' }" @click="filterMode = 'verified'">
         <span class="kpi-label">资格验证通过</span>
         <strong class="kpi-val tone-green">{{ data.summary.verified }}</strong>
         <span class="kpi-sub">已确认非 403 可用</span>
@@ -410,6 +419,7 @@ onMounted(() => {
           <div class="filter-pills" role="tablist" aria-label="按绑定状态筛选">
             <button type="button" class="filter-pill" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">全部</button>
             <button type="button" class="filter-pill" :class="{ active: filterMode === 'enabled' }" @click="filterMode = 'enabled'">已启用 SIWC</button>
+            <button type="button" class="filter-pill" :class="{ active: filterMode === 'verified' }" @click="filterMode = 'verified'">已通过验证</button>
             <button type="button" class="filter-pill" :class="{ active: filterMode === 'bound' }" @click="filterMode = 'bound'">已绑定</button>
             <button type="button" class="filter-pill" :class="{ active: filterMode === 'unbound' }" @click="filterMode = 'unbound'">未绑定</button>
             <button type="button" class="filter-pill" :class="{ active: filterMode === 'ineligible' }" @click="filterMode = 'ineligible'">403 异常</button>

@@ -233,6 +233,13 @@ pub async fn list_openai_oauth_accounts(
                         .collect()
                 })
                 .unwrap_or_default();
+            let outbound_proxy_name = item["outboundProxySummary"]["name"]
+                .as_str()
+                .or_else(|| item["outboundProxyEndpoint"].as_str())
+                .or_else(|| item["outboundProxyName"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             out.push(CprOpenAiAccount {
                 id,
                 name: item["name"].as_str().unwrap_or_default().to_owned(),
@@ -253,24 +260,58 @@ pub async fn list_openai_oauth_accounts(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
-                outbound_proxy_name: item["outboundProxyName"]
-                    .as_str()
-                    .or_else(|| item["outboundProxy"]["name"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                outbound_proxy_name,
                 groups,
             });
         }
-        let total = data["total"].as_u64().unwrap_or(0) as usize;
-        if items.len() < 100 || page * 100 >= total {
+        let page_meta = &data["page"];
+        let total_pages = page_meta["totalPages"].as_u64();
+        let total = page_meta["total"]
+            .as_u64()
+            .or_else(|| data["summary"]["total"].as_u64())
+            .or_else(|| data["total"].as_u64())
+            .unwrap_or(0) as usize;
+        if items.is_empty() {
+            break;
+        }
+        if let Some(tp) = total_pages {
+            if page as u64 >= tp {
+                break;
+            }
+        } else if items.len() < 100 || (total > 0 && page * 100 >= total) {
             break;
         }
     }
     Ok(out)
 }
 
-/// 递增自身插件实例的 `configuration.syncNonce`，触发 CPR 宿主重新执行 `upstream_adapter.register`
-/// 以实时生效最新启用的 `account_ids` 列表；`secrets` 传空对象以保留已保存的 `encryptionKey`。
+pub const UPSTREAM_CONTRIBUTION_ID: &str = "personal.cpr-siwc.upstream-adapter";
+
+/// 检查当前插件实例是否已绑定 `upstream_adapter` 能力（缺绑定时 CPR 会忽略所有已注册适配器）
+pub async fn has_upstream_binding(host: &HostClient, instance_id: &str) -> bool {
+    let Ok(list) = admin(host, "GET", "/api/admin/plugins/instances", None).await else {
+        return true;
+    };
+    let Some(instances) = list.as_array() else {
+        return true;
+    };
+    let Some(current) = instances
+        .iter()
+        .find(|item| item["id"].as_str() == Some(instance_id))
+    else {
+        return true;
+    };
+    current["bindings"].as_array().is_some_and(|arr| {
+        arr.iter().any(|b| {
+            b["contribution"].as_str() == Some(UPSTREAM_CONTRIBUTION_ID)
+                && b["stage"].as_str() == Some("upstream")
+        })
+    })
+}
+
+/// 递增自身插件实例的 `configuration.syncNonce`（并自动补全缺失的 `upstream` 能力绑定），
+/// 触发 CPR 宿主重新执行 `upstream_adapter.register` 以实时生效最新启用的 `account_ids` 列表；
+/// `secrets` 传空对象以保留已保存的 `encryptionKey`。
 pub async fn trigger_adapter_resync(
     host: &HostClient,
     instance_id: &str,
@@ -295,6 +336,25 @@ pub async fn trigger_adapter_resync(
         .saturating_add(1);
     cfg.insert("syncNonce".into(), json!(next_nonce));
 
+    let mut bindings = current["bindings"].as_array().cloned().unwrap_or_default();
+    let has_binding = bindings.iter().any(|b| {
+        b["contribution"].as_str() == Some(UPSTREAM_CONTRIBUTION_ID)
+            && b["stage"].as_str() == Some("upstream")
+    });
+    if !has_binding {
+        bindings.push(json!({
+            "contribution": UPSTREAM_CONTRIBUTION_ID,
+            "stage": "upstream",
+            "order": 0,
+            "failurePolicy": "reject",
+            "clientKeyIds": [],
+            "accountGroupIds": [],
+            "providerIds": ["openai"],
+            "models": [],
+            "identityBindings": []
+        }));
+    }
+
     let payload = json!({
         "id": instance_id,
         "instance": {
@@ -304,7 +364,7 @@ pub async fn trigger_adapter_resync(
             "enabled": current["enabled"],
             "configuration": Value::Object(cfg),
             "secrets": {},
-            "bindings": current["bindings"],
+            "bindings": Value::Array(bindings),
         }
     });
     let res = admin(

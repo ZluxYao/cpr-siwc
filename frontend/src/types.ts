@@ -13,7 +13,6 @@ export interface PluginSettings {
   defaultAgentName: string
   verifyModel: string
   refreshLeadSeconds: number
-  bypassCodexVscodeUa: boolean
   autoSyncAdapter: boolean
 }
 
@@ -58,6 +57,7 @@ export interface BootstrapData {
   version: string
   instanceId: string
   hasCustomEncryptionKey: boolean
+  hasUpstreamBinding: boolean
   responsesEndpoint: string
   settings: PluginSettings
   summary: {
