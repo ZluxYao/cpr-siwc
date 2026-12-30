@@ -1,5 +1,16 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.7`：修复 CPR 沙箱 iframe 内「复制链接」失败
+
+- **问题**：CPR 沙箱 iframe 禁止 `navigator.clipboard.writeText`，导致绑定弹窗点击「复制链接」报错。
+- **具体改动与涉及文件**：
+  - [clipboard.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/clipboard.ts)（新增）与 [App.vue](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/App.vue)：`navigator.clipboard.writeText` 失败时自动降级为离屏 `textarea` + `document.execCommand('copy')`，同时支持点击 `.url-box` 一键全选授权链接；
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml` 升级至 `0.1.7`，新增 [v0.1.7.md](file:///Users/zlux/subPlugin/cpr-siwc/docs/releases/v0.1.7.md)。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，358ms）通过；
+  - 后端：`cargo test --offline`（15/15 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项**：待推送并在真实 CPR `3.70.0` 宿主升级 `v0.1.7` 后验证沙箱 iframe 一键复制链接。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.6`：移除 `encryptionKey` 橙色提醒条、全面对齐哨兵 UI 风格与一键自动验证开启
 
 - **需求**：用户反馈 `encryptionKey` 橙色提醒条没必要且容易引起困惑；同时希望 `cpr-siwc` 独立页面借鉴 `cpr-sentinel` 的视觉与信息层级，能一眼分辨「正常 / 降智」、看到彩色套餐档位、配额进度条、分组/订阅筛选，并与哨兵保持一致的账号排序。

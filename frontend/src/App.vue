@@ -20,6 +20,7 @@ import {
 } from '@lucide/vue'
 import ViewportDialog from './components/ViewportDialog.vue'
 import { api } from './api'
+import { copyText, selectElementText } from './clipboard'
 import { planDisplayName, planSortRank, planStyle, planTierClass } from './plans'
 import type { AccountRow, BeginAuthResult, BootstrapData, CprOpenAiAccount, PluginSettings } from './types'
 
@@ -312,12 +313,13 @@ async function generateAuthUrl() {
 
 async function copyAuthorizeUrl() {
   if (!authSession.value?.authorizeUrl) return
-  try {
-    await navigator.clipboard.writeText(authSession.value.authorizeUrl)
+  const ok = await copyText(authSession.value.authorizeUrl)
+  if (ok) {
+    authError.value = ''
     copiedUrl.value = true
     setTimeout(() => { copiedUrl.value = false }, 2000)
-  } catch {
-    authError.value = '复制失败，请手动选中上方链接复制。'
+  } else {
+    authError.value = '浏览器限制了自动复制，请点击上方链接框一键全选后按 Ctrl+C / ⌘C 复制。'
   }
 }
 
@@ -836,7 +838,7 @@ onUnmounted(() => {
             </ZButton>
           </div>
           <template v-if="authSession">
-            <div class="url-box">{{ authSession.authorizeUrl }}</div>
+            <div class="url-box" title="点击一键全选链接" @click="selectElementText">{{ authSession.authorizeUrl }}</div>
             <div class="pill-row">
               <ZButton size="small" @click="copyAuthorizeUrl">
                 <template #icon><Copy :size="13" /></template>
