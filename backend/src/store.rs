@@ -340,10 +340,83 @@ pub async fn list_enabled_account_ids(host: &HostClient) -> Result<Vec<String>, 
         .collect())
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AuthSessionIndex {
+    entries: Vec<AuthSessionIndexEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthSessionIndexEntry {
+    session_id: String,
+    account_id: String,
+    expires_at_ms: u64,
+}
+
+const KEY_SESSION_INDEX: &str = "index";
+
+pub async fn prune_expired_auth_sessions(host: &HostClient) -> Result<(), PluginFault> {
+    let now = now_ms();
+    let Some(existing) = state_get(host, NS_SESSIONS, KEY_SESSION_INDEX).await? else {
+        return Ok(());
+    };
+    let ver = Some(existing.version);
+    let mut idx: AuthSessionIndex = serde_json::from_value(existing.value).unwrap_or_default();
+    let mut expired_ids = Vec::new();
+    idx.entries.retain(|e| {
+        if e.expires_at_ms <= now {
+            expired_ids.push(e.session_id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if expired_ids.is_empty() {
+        return Ok(());
+    }
+    for sid in expired_ids {
+        let _ = state_delete(host, NS_SESSIONS, &session_key(&sid)).await;
+    }
+    let _ = state_put(host, NS_SESSIONS, KEY_SESSION_INDEX, &idx, ver).await;
+    Ok(())
+}
+
 pub async fn put_auth_session(
     host: &HostClient,
     session: &StoredAuthSession,
 ) -> Result<(), PluginFault> {
+    let now = now_ms();
+    // 先清理已过期会话与同账号多余未消费旧会话，避免撑爆 auth_sessions 256 条记录上限
+    let existing = state_get(host, NS_SESSIONS, KEY_SESSION_INDEX).await?;
+    let ver = existing.as_ref().map(|r| r.version);
+    let mut idx: AuthSessionIndex = existing
+        .and_then(|r| serde_json::from_value(r.value).ok())
+        .unwrap_or_default();
+    let mut to_delete = Vec::new();
+    idx.entries.retain(|e| {
+        if e.expires_at_ms <= now {
+            to_delete.push(e.session_id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    // 单账号最多保留最近 2 条旧会话（加上新插入共 3 条）
+    let mut same_acct_count = 0usize;
+    for i in (0..idx.entries.len()).rev() {
+        if idx.entries[i].account_id == session.account_id {
+            same_acct_count += 1;
+            if same_acct_count > 2 {
+                let removed = idx.entries.remove(i);
+                to_delete.push(removed.session_id);
+            }
+        }
+    }
+    for sid in to_delete {
+        let _ = state_delete(host, NS_SESSIONS, &session_key(&sid)).await;
+    }
+
     state_put(
         host,
         NS_SESSIONS,
@@ -352,6 +425,13 @@ pub async fn put_auth_session(
         None,
     )
     .await?;
+
+    idx.entries.push(AuthSessionIndexEntry {
+        session_id: session.session_id.clone(),
+        account_id: session.account_id.clone(),
+        expires_at_ms: session.expires_at_ms,
+    });
+    let _ = state_put(host, NS_SESSIONS, KEY_SESSION_INDEX, &idx, ver).await;
     Ok(())
 }
 
@@ -363,8 +443,14 @@ pub async fn take_auth_session(
     let Some(rec) = state_get(host, NS_SESSIONS, &key).await? else {
         return Err(fault("授权会话不存在或已过期，请重新生成授权链接"));
     };
-    // 消费即删，防止重放
+    // 消费即删，防止重放，并从索引移除
     let _ = state_delete(host, NS_SESSIONS, &key).await;
+    if let Ok(Some(existing)) = state_get(host, NS_SESSIONS, KEY_SESSION_INDEX).await {
+        let ver = Some(existing.version);
+        let mut idx: AuthSessionIndex = serde_json::from_value(existing.value).unwrap_or_default();
+        idx.entries.retain(|e| e.session_id != session_id);
+        let _ = state_put(host, NS_SESSIONS, KEY_SESSION_INDEX, &idx, ver).await;
+    }
     let session: StoredAuthSession =
         serde_json::from_value(rec.value).map_err(|_| fault("授权会话数据无效"))?;
     if session.expires_at_ms <= now_ms() {

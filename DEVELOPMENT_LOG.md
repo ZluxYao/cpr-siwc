@@ -1,5 +1,28 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.2`：第二轮协议与安全深度复核（防毁一次性 RT / 音频输入修复 / Prompt Cache 隔离 / OIDC 与会话清理）
+
+- **问题 / 复核目标**：按用户要求继续深度排查，逐行对照 CPR 历史原生 SIWC 实现（`f287348ed~1`）、`sub2api-ranxi2001`、`sub2api-zuchengchen` 与 `CLIProxyAPI` 的请求/认证细节。
+- **具体改动与涉及文件**：
+  - [siwc.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/siwc.rs)：
+    - 在 `complete_authorization` 与 `ensure_fresh_access_token` 调用 `POST /api/accounts/oauth/token` **之前**预热 OpenAI JWKS，避免 JWKS 临时失败白白消耗一次性授权码或轮换作废旧 `refresh_token`；
+    - 新增结构化 `is_siwc_eligibility_rejection` / `is_siwc_eligibility_error_obj`（仅匹配 `error.code`/`type`、`upstream_error.code`/`type` 与 403 精确旧文案 `"User is not eligible for subscription sharing."`），杜绝普通 400 回显误判；
+    - `valid_issued_client_id` 上限放宽至 200（对齐 CPR 原版 `grant.rs`），`complete_authorization` 同步应用短租约半周期退避。
+  - [gateway.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/gateway.rs)：
+    - 移除仅适用于 `chatgpt.com/backend-api/codex` 的 `input_audio → input_audio_url` 误改写，保留官方 `api.openai.com/v1/responses` 原生 `input_audio`；
+    - 增补清理 `generate`、`stream_options` 字段并移除不支持的 `tool_search`；
+    - 新增 `derive_isolated_uuid`，对入站 `session_id` 头与请求体 `prompt_cache_key` 按 `(client_key_id, account_id, raw)` 派生隔离 UUID，兼顾缓存命中与跨租户隔离。
+  - [crypto.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/crypto.rs)：
+    - 补全 JWT `crit` 扩展拦截、JWKS `alg`/`use`/`key_ops` 与重复 `kid` 校验、OIDC `azp` 多受众校验、`nbf`/`iat` 时钟检查与 `sub` 控制字符过滤。
+  - [store.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/store.rs) & [main.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/main.rs)：
+    - 维护 `auth_sessions` 索引，新建会话和后台 `maintenance` 周期自动清理过期会话（单账号上限 3 条），避免撑爆 256 条命名空间配额。
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml`、`backend/Cargo.lock` 升级至 `0.1.2`，新增 `docs/releases/v0.1.2.md`。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，375ms）通过；
+  - 后端：`cargo test --offline`（12 项单测 + 1 项 `host_compatibility`，13/13 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项 / 限制**：
+  - 仍需在真实 CPR `3.70.0` 宿主机安装 `v0.1.2` 包做端到端真实 OpenAI SIWC 账号实测。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.1`：逐项对照 CPR `3.70.0` 宿主合同复核并修复 8 项关键缺陷
 
 - **问题 / 复核目标**：按用户要求对 `v0.1.0` 代码逐行对照 `codex-proxy-rs` 3.70.0 源码（`gateway-api`、`gateway-plugin/runtime`、`gateway-core`、`providers/openai`）排查潜在运行期缺陷。

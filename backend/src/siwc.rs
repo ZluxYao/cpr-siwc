@@ -103,7 +103,7 @@ pub fn valid_issued_client_id(id: &str) -> bool {
     let trimmed = id.trim();
     !trimmed.is_empty()
         && trimmed != SIWC_DYNAMIC_CLIENT_ID
-        && trimmed.len() <= 128
+        && trimmed.len() <= 200
         && trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -421,6 +421,7 @@ pub async fn complete_authorization(
     host: &HostClient,
     secret_box: &SecretBox,
     jwks_cache: &JwksCache,
+    settings: &PluginSettings,
     session_id: &str,
     callback_url: &str,
 ) -> Result<StoredSiwcSlot, PluginFault> {
@@ -443,6 +444,17 @@ pub async fn complete_authorization(
             "该 OpenAI 账号在 CPR 中处于停用状态，宿主不允许借用停用账号的出口代理发起网络请求；请先在 CPR 启用该账号后再完成 SIWC 绑定",
         ));
     }
+
+    // 在消耗一次性授权码前先预热 JWKS，避免 JWKS 网络故障白白浪费授权码
+    let _ = jwks_cache
+        .get(
+            host,
+            &session.account_id,
+            runtime.credential_revision,
+            false,
+        )
+        .await?;
+
     let form = form_encode(&[
         ("grant_type", "authorization_code"),
         ("client_id", &parsed.client_id),
@@ -520,6 +532,16 @@ pub async fn complete_authorization(
     let now = now_ms();
     let expires_at_ms = now.saturating_add((token.expires_in as u64).saturating_mul(1000));
     let earliest_refresh_at_ms = parse_earliest_refresh_ms(token.earliest_refresh_at.as_ref());
+    let short_floor = if (token.expires_in as u64) < settings.refresh_lead_seconds.saturating_mul(2)
+    {
+        Some(now.saturating_add(((token.expires_in as u64) / 2).max(60).saturating_mul(1000)))
+    } else {
+        None
+    };
+    let next_refresh_after_ms = match (earliest_refresh_at_ms, short_floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
 
     let tokens = SiwcTokens {
         access_token: token.access_token,
@@ -547,7 +569,7 @@ pub async fn complete_authorization(
         scopes,
         expires_at_ms,
         earliest_refresh_at_ms,
-        next_refresh_after_ms: earliest_refresh_at_ms,
+        next_refresh_after_ms,
         last_refresh_at_ms: Some(now),
         consecutive_refresh_failures: 0,
         last_refresh_error: None,
@@ -608,6 +630,10 @@ pub async fn ensure_fresh_access_token(
     }
 
     let old_tokens = slot.decrypt_tokens(secret_box)?;
+    // 在轮换一次性 refresh_token 前先预热 JWKS，避免 JWKS 临时失败导致新 RT 未保存而旧 RT 已作废
+    let _ = jwks_cache
+        .get(host, account_id, credential_revision, false)
+        .await?;
     let form = form_encode(&[
         ("grant_type", "refresh_token"),
         ("client_id", &slot.client_id),
@@ -853,7 +879,6 @@ pub async fn verify_eligibility(
                         .or_else(|| v["type"].as_str())
                         .unwrap_or_default();
                     if ev == "error" || ev == "response.failed" {
-                        let raw_text = frame.data.as_str();
                         let err_obj = if ev == "response.failed" {
                             &v["response"]["error"]
                         } else if v["error"].is_object() {
@@ -869,8 +894,7 @@ pub async fn verify_eligibility(
                             .as_str()
                             .unwrap_or("上游流返回失败事件")
                             .to_owned();
-                        let is_ineligible = code == SIWC_NOT_ELIGIBLE_CODE
-                            || raw_text.contains(SIWC_NOT_ELIGIBLE_CODE);
+                        let is_ineligible = is_siwc_eligibility_error_obj(err_obj, None);
                         stream_err = Some((is_ineligible, format!("{code}：{msg}")));
                         break;
                     }
@@ -925,10 +949,8 @@ pub async fn verify_eligibility(
     let err_body = read_all_bounded(&mut resp.body, 64 * 1024)
         .await
         .unwrap_or_default();
-    let err_text = String::from_utf8_lossy(&err_body);
-    let (code, detail) = extract_api_error(&err_body);
-    let is_ineligible = code.as_deref() == Some(SIWC_NOT_ELIGIBLE_CODE)
-        || err_text.contains(SIWC_NOT_ELIGIBLE_CODE);
+    let (_code, detail) = extract_api_error(&err_body);
+    let is_ineligible = is_siwc_eligibility_rejection(Some(status), &err_body);
 
     if is_ineligible {
         slot.eligibility = Eligibility::Ineligible;
@@ -982,6 +1004,44 @@ pub fn extract_oauth_error(body: &[u8]) -> String {
     } else {
         trimmed.chars().take(240).collect()
     }
+}
+
+/// 严格依据结构化错误对象（含 `upstream_error` 与 403 精确旧文案）判断 SIWC 资格拒绝，避免回显正文误判
+pub fn is_siwc_eligibility_error_obj(err_obj: &Value, status: Option<u16>) -> bool {
+    let matches_code = [
+        err_obj["code"].as_str(),
+        err_obj["type"].as_str(),
+        err_obj["upstream_error"]["code"].as_str(),
+        err_obj["upstream_error"]["type"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v == SIWC_NOT_ELIGIBLE_CODE);
+    if matches_code {
+        return true;
+    }
+    status == Some(403)
+        && err_obj["message"].as_str().is_some_and(|m| {
+            m.trim()
+                .eq_ignore_ascii_case("User is not eligible for subscription sharing.")
+        })
+}
+
+pub fn is_siwc_eligibility_rejection(status: Option<u16>, body: &[u8]) -> bool {
+    if let Some(code) = status
+        && !matches!(code, 403 | 502)
+    {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let err_obj = if v["error"].is_object() {
+        &v["error"]
+    } else {
+        &v
+    };
+    is_siwc_eligibility_error_obj(err_obj, status)
 }
 
 pub fn extract_api_error(body: &[u8]) -> (Option<String>, String) {
@@ -1095,5 +1155,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn detects_structured_siwc_eligibility_rejection_without_echo_false_positives() {
+        assert!(is_siwc_eligibility_rejection(
+            Some(403),
+            br#"{"error":{"code":"subscription_sharing_user_not_eligible","message":"blocked"}}"#
+        ));
+        assert!(is_siwc_eligibility_rejection(
+            Some(502),
+            br#"{"error":{"upstream_error":{"code":"subscription_sharing_user_not_eligible"}}}"#
+        ));
+        assert!(is_siwc_eligibility_rejection(
+            Some(403),
+            br#"{"error":{"message":"User is not eligible for subscription sharing."}}"#
+        ));
+        // Echoed string inside 400 message must NOT trigger false-positive account disable
+        assert!(!is_siwc_eligibility_rejection(
+            Some(400),
+            br#"{"error":{"code":"invalid_request","message":"subscription_sharing_user_not_eligible"}}"#
+        ));
     }
 }

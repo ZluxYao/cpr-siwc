@@ -18,7 +18,8 @@ use crate::{
     },
     store::{
         Eligibility, PluginSettings, RefreshLocks, delete_slot, get_slot, list_all_slots,
-        list_enabled_account_ids, load_settings, put_slot, save_settings,
+        list_enabled_account_ids, load_settings, prune_expired_auth_sessions, put_slot,
+        save_settings,
     },
 };
 use gateway_plugin_sdk::{
@@ -214,10 +215,12 @@ async fn handle_management(
                 let callback_url = body["callbackUrl"]
                     .as_str()
                     .ok_or_else(|| fault("缺少 callbackUrl"))?;
+                let settings = load_settings(h, &rt.default_agent_from_cfg).await?;
                 let slot = complete_authorization(
                     h,
                     &rt.secret_box,
                     &rt.jwks_cache,
+                    &settings,
                     session_id,
                     callback_url,
                 )
@@ -401,6 +404,7 @@ async fn handle_register_adapter(
 }
 
 async fn handle_maintenance(rt: Arc<Runtime>, host: HostClient) -> Result<(), PluginFault> {
+    let _ = prune_expired_auth_sessions(&host).await;
     let settings = load_settings(&host, &rt.default_agent_from_cfg).await?;
     let slots = list_all_slots(&host).await?;
     let lead_ms = settings.refresh_lead_seconds.saturating_mul(1000);

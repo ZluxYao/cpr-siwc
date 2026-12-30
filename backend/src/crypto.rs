@@ -107,6 +107,8 @@ pub struct VerifiedIdentity {
 struct JwtHeader {
     alg: String,
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +120,10 @@ struct JwksDocument {
 struct JwkKey {
     kty: String,
     kid: Option<String>,
+    alg: Option<String>,
+    #[serde(rename = "use")]
+    usage: Option<String>,
+    key_ops: Option<Vec<String>>,
     n: Option<String>,
     e: Option<String>,
 }
@@ -159,6 +165,9 @@ pub fn verify_rs256_id_token(
     if header.alg != "RS256" {
         return Err(format!("不支持的 ID Token 签名算法：{}", header.alg));
     }
+    if header.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err("ID Token 包含不支持的 crit 头部扩展".to_owned());
+    }
     let kid = header
         .kid
         .as_deref()
@@ -168,11 +177,21 @@ pub fn verify_rs256_id_token(
 
     let jwks: JwksDocument =
         serde_json::from_slice(jwks_json).map_err(|_| "OpenAI JWKS 解析失败".to_owned())?;
-    let jwk = jwks
-        .keys
-        .iter()
-        .find(|k| k.kty == "RSA" && k.kid.as_deref() == Some(kid))
+    let mut matching = jwks.keys.iter().filter(|k| {
+        k.kty == "RSA"
+            && k.kid.as_deref() == Some(kid)
+            && k.alg.as_deref().is_none_or(|a| a == "RS256")
+            && k.usage.as_deref().is_none_or(|u| u == "sig")
+            && k.key_ops
+                .as_ref()
+                .is_none_or(|ops| ops.iter().any(|op| op == "verify"))
+    });
+    let jwk = matching
+        .next()
         .ok_or_else(|| format!("OpenAI JWKS 中未找到匹配的签名密钥 kid={kid}"))?;
+    if matching.next().is_some() {
+        return Err(format!("OpenAI JWKS 中存在重复的签名密钥 kid={kid}"));
+    }
     let n_bytes = URL_SAFE_NO_PAD
         .decode(jwk.n.as_deref().unwrap_or_default())
         .map_err(|_| "JWKS 公钥模数无效".to_owned())?;
@@ -217,19 +236,33 @@ pub(crate) fn validate_id_token_claims(
     if iss != "https://auth.openai.com" {
         return Err("ID Token 签发方不匹配".to_owned());
     }
+    let azp = claims["azp"].as_str();
     let aud_ok = match claims.get("aud") {
         Some(Value::String(s)) => s == expected_client_id,
-        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
+        Some(Value::Array(arr)) => {
+            arr.iter().any(|v| v.as_str() == Some(expected_client_id))
+                && (arr.len() == 1 || azp.is_some())
+        }
         _ => false,
     };
-    if !aud_ok {
-        return Err("ID Token aud 与签发 client_id 不匹配".to_owned());
+    if !aud_ok || azp.is_some_and(|a| a != expected_client_id) {
+        return Err("ID Token aud/azp 与签发 client_id 不匹配".to_owned());
     }
     let exp = claims["exp"]
         .as_i64()
         .ok_or_else(|| "ID Token 缺少有效期 exp".to_owned())?;
     if exp <= now_secs - 60 {
         return Err("ID Token 已过期".to_owned());
+    }
+    if let Some(nbf) = claims["nbf"].as_i64()
+        && nbf > now_secs + 60
+    {
+        return Err("ID Token 尚未生效（nbf）".to_owned());
+    }
+    if let Some(iat) = claims["iat"].as_i64()
+        && iat > now_secs + 60
+    {
+        return Err("ID Token 签发时间晚于当前时间（iat）".to_owned());
     }
     if let Some(expected) = expected_nonce {
         let got = claims["nonce"].as_str().unwrap_or_default();
@@ -240,8 +273,8 @@ pub(crate) fn validate_id_token_claims(
     let subject = claims["sub"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "ID Token 缺少主体 sub".to_owned())?
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| "ID Token 缺少有效主体 sub".to_owned())?
         .to_owned();
     let email = claims["email"]
         .as_str()
@@ -310,11 +343,21 @@ mod tests {
         let claims_arr = json!({
             "iss": "https://auth.openai.com",
             "aud": ["other", "oaiapp_123"],
+            "azp": "oaiapp_123",
             "exp": 2000,
             "sub": "user-2"
         });
         let id2 = validate_id_token_claims(&claims_arr, "oaiapp_123", None, 1000).unwrap();
         assert_eq!(id2.subject, "user-2");
+
+        // Multi-aud without azp or mismatched azp rejected
+        let claims_bad_azp = json!({
+            "iss": "https://auth.openai.com",
+            "aud": ["other", "oaiapp_123"],
+            "exp": 2000,
+            "sub": "user-2"
+        });
+        assert!(validate_id_token_claims(&claims_bad_azp, "oaiapp_123", None, 1000).is_err());
 
         // Wrong nonce & expired rejected
         assert!(validate_id_token_claims(&claims_str, "oaiapp_123", Some("bad"), 1000).is_err());

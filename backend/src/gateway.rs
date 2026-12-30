@@ -5,7 +5,8 @@ use crate::{
     host::{now_ms, trigger_adapter_resync},
     siwc::{
         JwksCache, SIWC_NOT_ELIGIBLE_CODE, SIWC_RESPONSES_URL, ensure_fresh_access_token,
-        extract_api_error, read_all_bounded, user_agent_for,
+        extract_api_error, is_siwc_eligibility_error_obj, is_siwc_eligibility_rejection,
+        read_all_bounded, user_agent_for,
     },
     store::{Eligibility, PluginSettings, RefreshLocks, get_slot, put_slot},
 };
@@ -22,11 +23,12 @@ use gateway_plugin_sdk::{
     },
     client::{HostClient, StreamSender},
 };
+use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// SIWC 不支持的 19 项通用字段（综合 ranxi2001 / zuchengchen / sub2api-z / CPR 旧版实测清单）
+/// SIWC 不支持的通用及非 HTTP-SSE 字段（综合 ranxi2001 / zuchengchen / CLIProxyAPI / CPR 旧版实测清单）
 const SIWC_UNSUPPORTED_FIELDS: &[&str] = &[
     "background",
     "conversation",
@@ -47,6 +49,8 @@ const SIWC_UNSUPPORTED_FIELDS: &[&str] = &[
     "truncation",
     "user",
     "client_metadata",
+    "generate",
+    "stream_options",
 ];
 
 fn is_internal_metadata_event(event_type: &str) -> bool {
@@ -87,32 +91,28 @@ fn normalize_local_tool(tool: &mut Map<String, Value>) {
     }
 }
 
-fn normalize_input_audio(content: &mut [Value]) {
-    for part in content.iter_mut() {
-        let Some(obj) = part.as_object_mut() else {
-            continue;
-        };
-        if obj.get("type").and_then(Value::as_str) == Some("input_audio")
-            && let Some(audio) = obj.get("input_audio").and_then(Value::as_object)
-            && let Some(data) = audio.get("data").and_then(Value::as_str)
-        {
-            let fmt = audio
-                .get("format")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("wav");
-            let data_url = format!("data:audio/{fmt};base64,{data}");
-            obj.insert("type".into(), json!("input_audio_url"));
-            obj.remove("input_audio");
-            obj.insert("audio_url".into(), json!(data_url));
-        }
-    }
+/// 按 `(client_key_id, account_id, raw)` 派生确定性 UUID，既保持同租户同账号 Prompt Cache 命中，又彻底隔离跨租户/跨账号缓存键
+pub fn derive_isolated_uuid(
+    scope: &str,
+    client_key_id: &str,
+    account_id: &str,
+    raw: &str,
+) -> String {
+    let input = format!("cpr-siwc:{scope}:{client_key_id}:{account_id}:{raw}");
+    let d = digest(&SHA256, input.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d.as_ref()[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b).to_string()
 }
 
-/// 清洗并规范化 Responses 请求体为 SIWC HTTP SSE 格式，并应用 CPR 路由解析后的目标模型名
+/// 清洗并规范化 Responses 请求体为 SIWC HTTP SSE 格式，并应用 CPR 路由模型名与租户缓存键隔离
 pub fn normalize_siwc_request_body(
     body: &[u8],
     upstream_model: Option<&str>,
+    client_key_id: &str,
+    account_id: &str,
 ) -> Result<Vec<u8>, UpstreamFailure> {
     let mut value: Value = serde_json::from_slice(body).map_err(|_| UpstreamFailure {
         kind: UpstreamFailureKind::InvalidRequest,
@@ -149,6 +149,23 @@ pub fn normalize_siwc_request_body(
     }
     if let Some(model) = upstream_model.map(str::trim).filter(|s| !s.is_empty()) {
         payload.insert("model".into(), Value::String(model.to_owned()));
+    }
+    if let Some(cache_key) = payload
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        payload.insert(
+            "prompt_cache_key".into(),
+            Value::String(derive_isolated_uuid(
+                "prompt_cache_key",
+                client_key_id,
+                account_id,
+                &cache_key,
+            )),
+        );
     }
     payload.insert("store".into(), Value::Bool(false));
     payload.insert("stream".into(), Value::Bool(true));
@@ -203,9 +220,6 @@ pub fn normalize_siwc_request_body(
                 }
                 if obj.get("role").and_then(Value::as_str) == Some("system") {
                     obj.insert("role".into(), json!("developer"));
-                }
-                if let Some(Value::Array(parts)) = obj.get_mut("content") {
-                    normalize_input_audio(parts);
                 }
             }
             kept.push(item);
@@ -275,10 +289,7 @@ pub fn normalize_siwc_request_body(
                     }
                     grouped.push(raw);
                 }
-                "web_search"
-                | "web_search_preview"
-                | "web_search_preview_2025_03_11"
-                | "tool_search" => {
+                "web_search" | "web_search_preview" | "web_search_preview_2025_03_11" => {
                     grouped.push(raw);
                 }
                 _ => return Err(unsupported_tool_error()),
@@ -334,10 +345,12 @@ fn unsupported_tool_error() -> UpstreamFailure {
     }
 }
 
-/// 纯白名单重建 SIWC 出站 HTTP 头（零 ChatGPT-Account-Id / Cookie / Codex 特征头泄露）
+/// 纯白名单重建 SIWC 出站 HTTP 头（零 ChatGPT-Account-Id / Cookie / Codex 特征头泄露，session_id 按租户与账号隔离）
 pub fn build_siwc_headers(
     access_token: &str,
     agent_name: &str,
+    client_key_id: &str,
+    account_id: &str,
     incoming_headers: &[(String, Vec<u8>)],
 ) -> Vec<(String, Vec<u8>)> {
     let mut headers = vec![
@@ -353,7 +366,7 @@ pub fn build_siwc_headers(
             Uuid::new_v4().to_string().into_bytes(),
         ),
     ];
-    // 仅当客户端唯一传入合法 session_id 时透传，用于命中 Prompt Cache
+    // 仅当客户端唯一传入合法 session_id 时按 (client_key_id, account_id) 隔离派生后透传，防止跨租户缓存串号
     let mut session_vals = incoming_headers.iter().filter(|(k, _)| {
         k.eq_ignore_ascii_case("session_id") || k.eq_ignore_ascii_case("session-id")
     });
@@ -363,7 +376,8 @@ pub fn build_siwc_headers(
         && s.len() <= 256
         && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
     {
-        headers.push(("session_id".into(), s.as_bytes().to_vec()));
+        let isolated = derive_isolated_uuid("session_id", client_key_id, account_id, s);
+        headers.push(("session_id".into(), isolated.into_bytes()));
     }
     headers
 }
@@ -565,8 +579,7 @@ impl ResponsesEventMapper {
                 .as_str()
                 .unwrap_or("SIWC upstream stream error")
                 .to_owned();
-            let is_ineligible = code.as_deref() == Some(SIWC_NOT_ELIGIBLE_CODE)
-                || msg.contains(SIWC_NOT_ELIGIBLE_CODE);
+            let is_ineligible = is_siwc_eligibility_error_obj(err_obj, None);
             let kind = classify_error_code(code.as_deref(), None, is_ineligible);
             return Err((
                 UpstreamFailure {
@@ -875,7 +888,12 @@ pub async fn run_upstream_stream(
     raw_body: Vec<u8>,
     sender: StreamSender,
 ) {
-    let normalized = match normalize_siwc_request_body(&raw_body, Some(&request.upstream_model)) {
+    let normalized = match normalize_siwc_request_body(
+        &raw_body,
+        Some(&request.upstream_model),
+        &request.client_key_id,
+        &request.account_id,
+    ) {
         Ok(b) => b,
         Err(failure) => {
             send_failure(&sender, failure, None).await;
@@ -935,8 +953,13 @@ pub async fn run_upstream_stream(
     let mut resp = {
         let mut attempt = 0u8;
         loop {
-            let headers =
-                build_siwc_headers(&tokens.access_token, &slot.agent_name, &request.headers);
+            let headers = build_siwc_headers(
+                &tokens.access_token,
+                &slot.agent_name,
+                &request.client_key_id,
+                &request.account_id,
+                &request.headers,
+            );
             match host
                 .account_http(
                     AccountHttpRequest {
@@ -1022,8 +1045,7 @@ pub async fn run_upstream_stream(
             .await
             .unwrap_or_default();
         let (code, message) = extract_api_error(&err_body);
-        let is_ineligible = code.as_deref() == Some(SIWC_NOT_ELIGIBLE_CODE)
-            || message.contains(SIWC_NOT_ELIGIBLE_CODE);
+        let is_ineligible = is_siwc_eligibility_rejection(Some(resp.status), &err_body);
         if is_ineligible {
             mark_account_ineligible(
                 &host,
@@ -1184,10 +1206,14 @@ mod tests {
                 { "type": "web_search" }
             ]
         });
-        let out_bytes =
-            normalize_siwc_request_body(&serde_json::to_vec(&raw).unwrap(), Some("gpt-5.4-codex"))
-                .ok()
-                .unwrap();
+        let out_bytes = normalize_siwc_request_body(
+            &serde_json::to_vec(&raw).unwrap(),
+            Some("gpt-5.4-codex"),
+            "key_1",
+            "acct_1",
+        )
+        .ok()
+        .unwrap();
         let out: Value = serde_json::from_slice(&out_bytes).unwrap();
         assert_eq!(out["model"], "gpt-5.4-codex");
         assert_eq!(out["store"], false);
@@ -1216,17 +1242,26 @@ mod tests {
             ("x-codex-version".into(), b"1.0".to_vec()),
             ("session_id".into(), b"sess-123".to_vec()),
         ];
-        let headers = build_siwc_headers("siwc_tok", "CPR-SIWC", &incoming);
+        let headers = build_siwc_headers("siwc_tok", "CPR-SIWC", "key_a", "acct_1", &incoming);
+        let headers_other_key =
+            build_siwc_headers("siwc_tok", "CPR-SIWC", "key_b", "acct_1", &incoming);
         assert!(
             headers
                 .iter()
                 .any(|(k, v)| k == "authorization" && v == b"Bearer siwc_tok")
         );
-        assert!(
-            headers
-                .iter()
-                .any(|(k, v)| k == "session_id" && v == b"sess-123")
-        );
+        let s1 = headers
+            .iter()
+            .find(|(k, _)| k == "session_id")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let s2 = headers_other_key
+            .iter()
+            .find(|(k, _)| k == "session_id")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_ne!(s1, b"sess-123".to_vec());
+        assert_ne!(s1, s2);
         assert!(
             !headers
                 .iter()
@@ -1234,6 +1269,44 @@ mod tests {
                     || k.eq_ignore_ascii_case("cookie")
                     || k.eq_ignore_ascii_case("x-codex-version"))
         );
+    }
+
+    #[test]
+    fn preserves_input_audio_and_isolates_prompt_cache_key() {
+        let raw = json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "shared-key",
+            "generate": false,
+            "stream_options": { "include_usage": true },
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_audio", "input_audio": { "data": "AAAA", "format": "wav" } }]
+            }]
+        });
+        let b1 = normalize_siwc_request_body(
+            &serde_json::to_vec(&raw).unwrap(),
+            None,
+            "key_1",
+            "acct_1",
+        )
+        .ok()
+        .unwrap();
+        let b2 = normalize_siwc_request_body(
+            &serde_json::to_vec(&raw).unwrap(),
+            None,
+            "key_2",
+            "acct_1",
+        )
+        .ok()
+        .unwrap();
+        let v1: Value = serde_json::from_slice(&b1).unwrap();
+        let v2: Value = serde_json::from_slice(&b2).unwrap();
+        assert!(v1.get("generate").is_none());
+        assert!(v1.get("stream_options").is_none());
+        assert_eq!(v1["input"][0]["content"][0]["type"], "input_audio");
+        assert_ne!(v1["prompt_cache_key"], "shared-key");
+        assert_ne!(v1["prompt_cache_key"], v2["prompt_cache_key"]);
     }
 
     #[test]
