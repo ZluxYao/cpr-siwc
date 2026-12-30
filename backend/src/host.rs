@@ -309,12 +309,13 @@ pub async fn has_upstream_binding(host: &HostClient, instance_id: &str) -> bool 
     })
 }
 
-/// 递增自身插件实例的 `configuration.syncNonce`（并自动补全缺失的 `upstream` 能力绑定），
-/// 触发 CPR 宿主重新执行 `upstream_adapter.register` 以实时生效最新启用的 `account_ids` 列表；
+/// 将最新启用的 SIWC 账号列表写入 `configuration.enabledAccountIds` 并递增 `syncNonce`
+/// （同时自动补全缺失的 `upstream` 能力绑定），触发 CPR 宿主以新配置启动候选进程并执行 `upstream_adapter.register`；
 /// `secrets` 传空对象以保留已保存的 `encryptionKey`。
 pub async fn trigger_adapter_resync(
     host: &HostClient,
     instance_id: &str,
+    enabled_account_ids: &[String],
 ) -> Result<u64, PluginFault> {
     let list = admin(host, "GET", "/api/admin/plugins/instances", None).await?;
     let instances = list
@@ -334,7 +335,15 @@ pub async fn trigger_adapter_resync(
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .saturating_add(1);
+    let mut normalized_ids: Vec<String> = enabled_account_ids
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalized_ids.sort();
+    normalized_ids.dedup();
     cfg.insert("syncNonce".into(), json!(next_nonce));
+    cfg.insert("enabledAccountIds".into(), json!(normalized_ids));
 
     let mut bindings = current["bindings"].as_array().cloned().unwrap_or_default();
     let has_binding = bindings.iter().any(|b| {

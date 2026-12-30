@@ -1,5 +1,20 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.4`：修复真实 CPR `3.70.0` 启用插件时「上游适配器注册失败」阻塞问题
+
+- **问题**：用户在真实 CPR `3.70.0` 启用 `cpr-siwc` `v0.1.2` 时报错「上游适配器注册失败」。
+- **根因定位**：核查 CPR `gateway-plugin/runtime/src/{generation/instance.rs,generation/state.rs,callback/private_state.rs}`：候选实例启动后在 `Stage::Registration` 阶段调用 `upstream_adapter.register`，此时宿主尚未提交状态 fence 并调用 `PluginPrivateState::activate(owner)`，因此注册回调中调用 `host.state.get` 会被宿主直接返回 `PermissionDenied`，导致 `read_registration` 失败并报「上游适配器注册失败」。
+- **具体改动与涉及文件**：
+  - [plugin.json](file:///Users/zlux/subPlugin/cpr-siwc/plugin.json)：在 `configurationSchema` 新增由插件自动维护的 `enabledAccountIds`（字符串数组，默认 `[]`）；
+  - [main.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/main.rs)：启动握手直接解析 `Handshake.configuration.enabledAccountIds` 存入 `Runtime.configured_enabled_ids`，`UPSTREAM_ADAPTER_REGISTER` 改为纯无状态 `build_adapter_registration`（零 `host.state.*` RPC）；后台 `maintenance` 对比 `list_enabled_account_ids` 与 `configured_enabled_ids` 检测漂移并安全同步；新增无状态注册单元测试；
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/host.rs)：`trigger_adapter_resync` 接收最新 `enabled_account_ids`，写入 `configuration.enabledAccountIds` 并递增 `syncNonce`；
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml`、`backend/Cargo.lock` 升级至 `0.1.4`，新增 `docs/releases/v0.1.4.md`。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，310ms）通过；
+  - 后端：`cargo test --offline`（14 项单测 + 1 项 `host_compatibility`，15/15 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项 / 限制**：
+  - 待用户在真实 CPR `3.70.0` 安装 `v0.1.4` 复测启用、绑定 SIWC、验证资格、开启通道与流式推理。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.3`：第三轮 CPR `observation`/`failure`/`event` 边界校验与推理热路径解耦
 
 - **问题 / 复核目标**：按用户要求继续排查剩余隐患，逐行核对 CPR `upstream_adapter/{observation,failure,event}.rs` 与 `management/validation.rs` 边界校验逻辑及前端提示条样式。

@@ -41,7 +41,6 @@ use gateway_plugin_sdk::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
-use tokio::sync::RwLock;
 
 struct Runtime {
     instance_id: String,
@@ -49,7 +48,9 @@ struct Runtime {
     secret_box: SecretBox,
     jwks_cache: Arc<JwksCache>,
     refresh_locks: Arc<RefreshLocks>,
-    registered_account_ids: RwLock<Option<Vec<String>>>,
+    /// 启动握手时从 `configuration.enabledAccountIds` 读取的已排序接管账号快照。
+    /// CPR 在 `Stage::Registration` 阶段尚未激活私有状态 fence，注册适配器必须直接读此快照而不能调用 `host.state.*`。
+    configured_enabled_ids: Vec<String>,
 }
 
 fn management_registration() -> ManagementRegistration {
@@ -253,7 +254,10 @@ async fn handle_management(
                 .await?;
                 let mut synced = false;
                 if res.eligibility == Eligibility::Ineligible && settings.auto_sync_adapter {
-                    synced = trigger_adapter_resync(h, &rt.instance_id).await.is_ok();
+                    let enabled_ids = list_enabled_account_ids(h).await.unwrap_or_default();
+                    synced = trigger_adapter_resync(h, &rt.instance_id, &enabled_ids)
+                        .await
+                        .is_ok();
                 }
                 Ok(json!({
                     "ok": true,
@@ -295,7 +299,8 @@ async fn handle_management(
                 let mut sync_error = None;
                 let mut adapter_synced = false;
                 if settings.auto_sync_adapter {
-                    match trigger_adapter_resync(h, &rt.instance_id).await {
+                    let enabled_ids = list_enabled_account_ids(h).await?;
+                    match trigger_adapter_resync(h, &rt.instance_id, &enabled_ids).await {
                         Ok(_) => adapter_synced = true,
                         Err(e) => sync_error = Some(e.message),
                     }
@@ -351,7 +356,10 @@ async fn handle_management(
                 let settings = load_settings(h, &rt.default_agent_from_cfg).await?;
                 let mut adapter_synced = false;
                 if was_enabled && settings.auto_sync_adapter {
-                    adapter_synced = trigger_adapter_resync(h, &rt.instance_id).await.is_ok();
+                    let enabled_ids = list_enabled_account_ids(h).await.unwrap_or_default();
+                    adapter_synced = trigger_adapter_resync(h, &rt.instance_id, &enabled_ids)
+                        .await
+                        .is_ok();
                 }
                 Ok(json!({
                     "ok": true,
@@ -360,9 +368,9 @@ async fn handle_management(
                 }))
             }
             ("POST", "api/adapter/sync") => {
-                // 先读出已启用账号列表，再触发实例配置递增，避免重载期间对旧进程做额外状态回调
+                // 先读出已启用账号列表，再写入配置并触发实例重载，避免重载期间对旧进程做额外状态回调
                 let enabled_ids = list_enabled_account_ids(h).await?;
-                let rev = trigger_adapter_resync(h, &rt.instance_id).await?;
+                let rev = trigger_adapter_resync(h, &rt.instance_id, &enabled_ids).await?;
                 Ok(json!({
                     "ok": true,
                     "configRevision": rev,
@@ -380,18 +388,29 @@ async fn handle_management(
     }
 }
 
-async fn handle_register_adapter(
-    rt: &Runtime,
-    host: &HostClient,
-) -> Result<UpstreamAdapterRegistration, PluginFault> {
-    let mut enabled_ids = list_enabled_account_ids(host).await?;
-    enabled_ids.sort();
-    enabled_ids.dedup();
-    *rt.registered_account_ids.write().await = Some(enabled_ids.clone());
+fn parse_configured_enabled_ids(cfg: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = cfg
+        .get("enabledAccountIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn build_adapter_registration(enabled_ids: &[String]) -> UpstreamAdapterRegistration {
     if enabled_ids.is_empty() {
-        return Ok(UpstreamAdapterRegistration { adapters: vec![] });
+        return UpstreamAdapterRegistration { adapters: vec![] };
     }
-    Ok(UpstreamAdapterRegistration {
+    UpstreamAdapterRegistration {
         adapters: vec![UpstreamAdapterDeclaration {
             id: "openai-siwc".into(),
             provider: BuiltinProvider::OpenAi,
@@ -404,9 +423,9 @@ async fn handle_register_adapter(
             transport: UpstreamTransport::HttpSse,
             protocol: "openai".into(),
             models: vec![],
-            account_ids: enabled_ids,
+            account_ids: enabled_ids.to_vec(),
         }],
-    })
+    }
 }
 
 async fn handle_maintenance(rt: Arc<Runtime>, host: HostClient) -> Result<(), PluginFault> {
@@ -441,15 +460,13 @@ async fn handle_maintenance(rt: Arc<Runtime>, host: HostClient) -> Result<(), Pl
             .await;
         }
     }
-    // 后台漂移检测：若运行中 403 标红或外部变更导致当前启用集合与上次注册快照不一致，安全触发适配器重同步
-    if settings.auto_sync_adapter
-        && let Some(registered) = rt.registered_account_ids.read().await.clone()
-    {
+    // 后台漂移检测：若运行中 403 标红或外部变更导致当前启用集合与握手配置快照不一致，安全触发适配器重同步
+    if settings.auto_sync_adapter {
         let mut current = list_enabled_account_ids(&host).await?;
         current.sort();
         current.dedup();
-        if current != registered {
-            let _ = trigger_adapter_resync(&host, &rt.instance_id).await;
+        if current != rt.configured_enabled_ids {
+            let _ = trigger_adapter_resync(&host, &rt.instance_id, &current).await;
         }
     }
     Ok(())
@@ -487,13 +504,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or("CPR-SIWC")
         .to_owned();
 
+    let configured_enabled_ids = parse_configured_enabled_ids(&hs.configuration);
+
     let runtime = Arc::new(Runtime {
         instance_id: hs.instance_id.clone(),
         default_agent_from_cfg: default_agent,
         secret_box: SecretBox::from_config(enc_key, &hs.instance_id),
         jwks_cache: Arc::new(JwksCache::default()),
         refresh_locks: Arc::new(RefreshLocks::default()),
-        registered_account_ids: RwLock::new(None),
+        configured_enabled_ids,
     });
 
     let rt_mgmt = runtime.clone();
@@ -505,12 +524,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .management(management_registration(), move |call| {
             handle_management(rt_mgmt.clone(), call)
         })?
-        .on(methods::UPSTREAM_ADAPTER_REGISTER, move |call| {
-            let rt = rt_reg.clone();
-            async move {
-                let reg = handle_register_adapter(&rt, &call.host).await?;
-                Ok(TypedReply::new(reg))
-            }
+        .on(methods::UPSTREAM_ADAPTER_REGISTER, move |_call| {
+            let reg = build_adapter_registration(&rt_reg.configured_enabled_ids);
+            async move { Ok(TypedReply::new(reg)) }
         })?
         .on(methods::UPSTREAM_ADAPTER_EXECUTE, move |call| {
             let rt = rt_exec.clone();
@@ -578,5 +594,18 @@ mod tests {
                 "missing route {m} {p}"
             );
         }
+    }
+
+    #[test]
+    fn adapter_registration_is_stateless_and_reads_configuration_snapshot() {
+        assert!(build_adapter_registration(&[]).adapters.is_empty());
+        let parsed = parse_configured_enabled_ids(&json!({
+            "enabledAccountIds": ["acct_b", " ", "acct_a", "acct_b"]
+        }));
+        assert_eq!(parsed, vec!["acct_a", "acct_b"]);
+        let reg = build_adapter_registration(&parsed);
+        assert_eq!(reg.adapters.len(), 1);
+        assert_eq!(reg.adapters[0].id, "openai-siwc");
+        assert_eq!(reg.adapters[0].account_ids, vec!["acct_a", "acct_b"]);
     }
 }
