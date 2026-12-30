@@ -1,5 +1,23 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-30 (Asia/Shanghai) — `v0.1.6`：移除 `encryptionKey` 橙色提醒条、全面对齐哨兵 UI 风格与一键自动验证开启
+
+- **需求**：用户反馈 `encryptionKey` 橙色提醒条没必要且容易引起困惑；同时希望 `cpr-siwc` 独立页面借鉴 `cpr-sentinel` 的视觉与信息层级，能一眼分辨「正常 / 降智」、看到彩色套餐档位、配额进度条、分组/订阅筛选，并与哨兵保持一致的账号排序。
+- **具体改动与涉及文件**：
+  - [host.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/host.rs)：`CprOpenAiAccount` 扩展提取 `proxyCountry`、`weight`、`quota5hUsed/ResetAt/LimitPercent`、`quota7dUsed/ResetAt/LimitPercent`、`quotaLimitReached`（完整复用 `cpr-sentinel` 的 `windowSeconds` / `accountWide` / `quotaSettings` 解析规则）；
+  - [main.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/src/main.rs)：`POST api/siwc/complete` 新增可选 `autoVerify` 与 `autoEnable`（支持保存凭据后自动验证资格、通过则自动开启 SIWC 通道并热同步适配器，遇 403 自动保留原生 OA）；
+  - [plans.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/plans.ts)、[types.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/types.ts)、[api.ts](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/api.ts)：引入与 `cpr-sentinel` 一致的订阅档位归一/配色/排序工具与新字段类型；
+  - [App.vue](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/App.vue) & [style.css](file:///Users/zlux/subPlugin/cpr-siwc/frontend/src/style.css)：
+    - 移除顶部橙色 `encryptionKey` 警告条（`plugin.json` 仍保留其为可选字段，说明更新为默认基于实例 ID 自动派生密钥）；
+    - 新增工具栏「全部分组」「全部订阅」「排序方式（默认名称自然排序同哨兵 / 按订阅档位 / SIWC 状态优先）」下拉框；
+    - 表格升级为头像 + 邮箱/账户名、彩色档位徽章（`Pro 500` / `Pro 200` / `Pro 100` / `Team 5x` / `Plus` / `Team 1x` 等）+ 5h/7d 配额条（含 `限N%` 刻度线与倒计时）、语义着色分组徽章（`正常` 绿 / `降智` 红、多分组折叠 `+N`）+ CPR 状态胶囊 + 代理国旗；
+    - 绑定/重授权第 2 步默认勾选「保存后自动验证资格，验证通过后自动开启 SIWC 推理通道」；
+  - 版本与发布说明：`plugin.json`、`frontend/package.json`、`backend/Cargo.toml` 升级至 `0.1.6`，新增 [v0.1.6.md](file:///Users/zlux/subPlugin/cpr-siwc/docs/releases/v0.1.6.md)。
+- **验证**：
+  - 前端：`npm run build`（`vue-tsc --noEmit && vite build`，334ms）通过；
+  - 后端：`cargo test --offline`（14 项单测 + 1 项 `host_compatibility`，15/15 通过）、`cargo clippy --locked --offline --all-targets -- -D warnings`（0 警告）、`cargo fmt --check` 通过。
+- **未验证项**：待用户在 CPR `3.70.0` 升级至 `v0.1.6` 后实测页面视觉呈现、筛选排序与一键绑定→自动验证→自动开启全流程。
+
 ## 2026-12-30 (Asia/Shanghai) — `v0.1.5`：修复 CPR 扩展页沙箱 iframe 中 `Failed to fetch`
 
 - **问题**：用户在真实 CPR `3.70.0` 成功启用并打开 `cpr-siwc` `v0.1.4` 页面后，接口调用报 `Failed to fetch`。

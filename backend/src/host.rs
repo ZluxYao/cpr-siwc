@@ -192,7 +192,153 @@ pub struct CprOpenAiAccount {
     pub authentication_kind: String,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_name: Option<String>,
+    pub proxy_country: Option<String>,
     pub groups: Vec<String>,
+    pub weight: Option<u64>,
+    pub quota_5h_used: Option<f64>,
+    pub quota_5h_reset_at: Option<String>,
+    pub quota_5h_limit_percent: Option<u8>,
+    pub quota_7d_used: Option<f64>,
+    pub quota_7d_reset_at: Option<String>,
+    pub quota_7d_limit_percent: Option<u8>,
+    pub quota_limit_reached: bool,
+}
+
+#[derive(Default)]
+struct ExtractedQuotaWindows {
+    used_5h: Option<f64>,
+    reset_5h: Option<String>,
+    key_5h: Option<String>,
+    used_7d: Option<f64>,
+    reset_7d: Option<String>,
+    key_7d: Option<String>,
+}
+
+fn classify_quota_key_slot(raw_key: &str) -> Option<&'static str> {
+    let k = raw_key.trim().to_ascii_lowercase();
+    if k.contains("7d") || k.contains("week") || k.contains("secondary") {
+        Some("7d")
+    } else if k.contains("5h") || k.contains("primary") {
+        Some("5h")
+    } else {
+        None
+    }
+}
+
+fn extract_quota_windows(windows: &Value) -> ExtractedQuotaWindows {
+    let Some(list) = windows.as_array() else {
+        return ExtractedQuotaWindows::default();
+    };
+    let mut out = ExtractedQuotaWindows::default();
+    for prefer_account_wide in [true, false] {
+        for w in list {
+            let is_account_wide = w["accountWide"].as_bool().unwrap_or(true);
+            if is_account_wide != prefer_account_wide {
+                continue;
+            }
+            let used = w["usedPercent"]
+                .as_f64()
+                .or_else(|| w["limitReached"].as_bool().filter(|&b| b).map(|_| 100.0));
+            let reset = w["resetAt"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let secs = w["windowSeconds"].as_u64().unwrap_or(0);
+            let raw_key = w["key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let key = raw_key.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let role = w["role"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let label = w["windowLabelDisplay"]
+                .as_str()
+                .or_else(|| w["labelDisplay"].as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let slot = if (518_400..=691_200).contains(&secs) {
+                Some("7d")
+            } else if (14_400..=21_600).contains(&secs) {
+                Some("5h")
+            } else if (172_800..2_160_000).contains(&secs) {
+                Some("7d")
+            } else if secs > 0 {
+                Some("5h")
+            } else if key.contains("7d")
+                || key.contains("week")
+                || label.contains("周")
+                || label.contains("7d")
+                || role == "secondary"
+            {
+                Some("7d")
+            } else if key.contains("5h")
+                || label.contains("5小时")
+                || label.contains("5h")
+                || role == "primary"
+            {
+                Some("5h")
+            } else {
+                None
+            };
+            match slot {
+                Some("5h") => {
+                    if out.used_5h.is_none() {
+                        out.used_5h = used;
+                    }
+                    if out.reset_5h.is_none() {
+                        out.reset_5h = reset;
+                    }
+                    if out.key_5h.is_none() {
+                        out.key_5h = raw_key;
+                    }
+                }
+                Some("7d") => {
+                    if out.used_7d.is_none() {
+                        out.used_7d = used;
+                    }
+                    if out.reset_7d.is_none() {
+                        out.reset_7d = reset;
+                    }
+                    if out.key_7d.is_none() {
+                        out.key_7d = raw_key;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn extract_quota_limits(
+    quota_settings: &Value,
+    key_5h: Option<&str>,
+    key_7d: Option<&str>,
+) -> (Option<u8>, Option<u8>) {
+    let Some(obj) = quota_settings.as_object() else {
+        return (None, None);
+    };
+    let read_pct = |k: &str| {
+        obj.get(k)
+            .and_then(|v| v["limitPercent"].as_u64())
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| (1..=100).contains(n))
+    };
+    let mut lim_5h = key_5h.and_then(read_pct);
+    let mut lim_7d = key_7d.and_then(read_pct);
+    for (k, v) in obj {
+        let pct = v["limitPercent"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| (1..=100).contains(n));
+        match classify_quota_key_slot(k) {
+            Some("5h") if lim_5h.is_none() => lim_5h = pct,
+            Some("7d") if lim_7d.is_none() => lim_7d = pct,
+            _ => {}
+        }
+    }
+    (lim_5h, lim_7d)
 }
 
 /// 分页读取 CPR 中所有 OpenAI OAuth 账号（用于双授权挂载列表）
@@ -240,6 +386,19 @@ pub async fn list_openai_oauth_accounts(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let proxy_country = item["outboundProxySummary"]["detectedLocation"]["countryCode"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let qw = extract_quota_windows(&item["quota"]["windows"]);
+            let (quota_5h_limit_percent, quota_7d_limit_percent) = extract_quota_limits(
+                &item["quotaSettings"],
+                qw.key_5h.as_deref(),
+                qw.key_7d.as_deref(),
+            );
+            let quota_limit_reached = item["quota"]["limitReached"].as_bool().unwrap_or(false);
+            let weight = item["weight"].as_u64();
             out.push(CprOpenAiAccount {
                 id,
                 name: item["name"].as_str().unwrap_or_default().to_owned(),
@@ -261,7 +420,16 @@ pub async fn list_openai_oauth_accounts(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
                 outbound_proxy_name,
+                proxy_country,
                 groups,
+                weight,
+                quota_5h_used: qw.used_5h,
+                quota_5h_reset_at: qw.reset_5h,
+                quota_5h_limit_percent,
+                quota_7d_used: qw.used_7d,
+                quota_7d_reset_at: qw.reset_7d,
+                quota_7d_limit_percent,
+                quota_limit_reached,
             });
         }
         let page_meta = &data["page"];

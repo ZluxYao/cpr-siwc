@@ -218,8 +218,10 @@ async fn handle_management(
                 let callback_url = body["callbackUrl"]
                     .as_str()
                     .ok_or_else(|| fault("缺少 callbackUrl"))?;
+                let auto_verify = body["autoVerify"].as_bool().unwrap_or(false);
+                let auto_enable = body["autoEnable"].as_bool().unwrap_or(false);
                 let settings = load_settings(h, &rt.default_agent_from_cfg).await?;
-                let slot = complete_authorization(
+                let mut slot = complete_authorization(
                     h,
                     &rt.secret_box,
                     &rt.jwks_cache,
@@ -228,9 +230,61 @@ async fn handle_management(
                     callback_url,
                 )
                 .await?;
+                let mut verify_result = Value::Null;
+                let mut verify_error: Option<String> = None;
+                let mut adapter_synced = false;
+                let mut sync_error: Option<String> = None;
+
+                if auto_verify {
+                    match verify_eligibility(
+                        h,
+                        &rt.secret_box,
+                        &rt.jwks_cache,
+                        &rt.refresh_locks,
+                        &settings,
+                        &slot.account_id,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(vres) => {
+                            let verified = vres.eligibility == Eligibility::Verified;
+                            verify_result = serde_json::to_value(&vres).unwrap_or(Value::Null);
+                            if let Ok(Some((latest, ver))) = get_slot(h, &slot.account_id).await {
+                                slot = latest;
+                                if verified && auto_enable {
+                                    slot.enabled = true;
+                                    slot.updated_at_ms = now_ms();
+                                    if let Err(err) = put_slot(h, &slot, Some(ver)).await {
+                                        sync_error = Some(err.message);
+                                    } else if settings.auto_sync_adapter {
+                                        let enabled_ids =
+                                            list_enabled_account_ids(h).await.unwrap_or_default();
+                                        match trigger_adapter_resync(
+                                            h,
+                                            &rt.instance_id,
+                                            &enabled_ids,
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => adapter_synced = true,
+                                            Err(err) => sync_error = Some(err.message),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => verify_error = Some(err.message),
+                    }
+                }
+
                 Ok(json!({
                     "ok": true,
                     "slot": slot.public_view(),
+                    "verifyResult": verify_result,
+                    "verifyError": verify_error,
+                    "adapterSynced": adapter_synced,
+                    "syncError": sync_error,
                 }))
             }
             ("POST", "api/siwc/verify") => {

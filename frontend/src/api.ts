@@ -40,8 +40,15 @@ export const api = {
     request<{ ok: boolean; settings: PluginSettings }>('POST', 'api/settings', settings),
   beginAuth: (payload: { accountId: string; agentName?: string; forceNew?: boolean }) =>
     request<BeginAuthResult>('POST', 'api/siwc/begin', payload),
-  completeAuth: (payload: { sessionId: string; callbackUrl: string }) =>
-    request<{ ok: boolean; slot: SiwcSlotView }>('POST', 'api/siwc/complete', payload),
+  completeAuth: (payload: { sessionId: string; callbackUrl: string; autoVerify?: boolean; autoEnable?: boolean }) =>
+    request<{
+      ok: boolean
+      slot: SiwcSlotView
+      verifyResult?: { eligibility: SiwcSlotView['eligibility']; statusCode: number; message: string; slot: SiwcSlotView } | null
+      verifyError?: string | null
+      adapterSynced?: boolean
+      syncError?: string | null
+    }>('POST', 'api/siwc/complete', payload),
   verify: (payload: { accountId: string; model?: string }) =>
     request<VerifyResult>('POST', 'api/siwc/verify', payload),
   toggle: (payload: { accountId: string; enabled: boolean; force?: boolean }) =>

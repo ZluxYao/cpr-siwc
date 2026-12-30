@@ -39,7 +39,16 @@ export interface CprOpenAiAccount {
   authenticationKind: string
   outboundProxyId?: string | null
   outboundProxyName?: string | null
+  proxyCountry?: string | null
   groups: string[]
+  weight?: number | null
+  quota5hUsed?: number | null
+  quota5hResetAt?: string | null
+  quota5hLimitPercent?: number | null
+  quota7dUsed?: number | null
+  quota7dResetAt?: string | null
+  quota7dLimitPercent?: number | null
+  quotaLimitReached?: boolean
 }
 
 export interface SiwcSlotView {
