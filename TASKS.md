@@ -1,0 +1,16 @@
+# CPR SIWC 双授权（`cpr-siwc`）任务清单
+
+## 已完成
+
+- [x] `v0.1.0`：初始化独立插件仓库 `cpr-siwc`（`personal.cpr-siwc`），对齐 CPR `3.70.0` `upstream_adapter` v5 / `management` v2 / `maintenance` 合同
+- [x] 实现 `crypto.rs`：AES-256-GCM（AAD 绑定账号 ID）凭据加密、PKCE S256、OpenAI JWKS RS256 `id_token` 验签（兼容 `aud` 字符串与数组）
+- [x] 实现 `siwc.rs` + `store.rs`：SIWC 动态注册授权、重授权复用 `client_id` + `id_token_hint` + `login_hint`、严格回调校验、按账号单飞刷新锁（遵守 `earliest_refresh_at` 与短租约半周期退避）与轻量资格验证（默认绑定后待验证不自动开启）
+- [x] 实现 `gateway.rs`：19 项不支持字段清洗、`configuration_update` 与 `reasoning_effort` 提升、`function/custom` 工具按 `namespace="functions"` 归组、内联 `input_audio` 规范化、纯白名单出站头（经 `host.account_http` 复用账号出口代理且零 `ChatGPT-Account-Id` 泄露）、完整 Responses SSE → CPR `UpstreamAdapterEvent` (GPE2) 增量转码与 `subscription_sharing_user_not_eligible` 403 自动降级标红
+- [x] 实现 `host.rs` + `main.rs`：OpenAI OAuth 账号列表拉取、切换开关自动递增 `syncNonce` 触发 CPR `upstream_adapter.register` 热重载、后台 `maintenance` 定期刷新到期令牌
+- [x] 构建 Vue 3 + `@codex-proxy/ui` 管理界面（浅/深色联动、KPI 概览与状态筛选、双授权一键通道开关、绑定/重授权向导弹窗、资格验证、手动刷新、解绑确认与插件设置）
+- [x] 配置打包脚本（`scripts/package.sh`、`scripts/verify_artifact.py`）与 GitHub Actions `x86_64-unknown-linux-gnu` 自动发布流水线
+
+## 待办 / 后续演进
+
+- [ ] 在真实 CPR `3.70.0` 宿主机安装 `v0.1.0` 包并配置 `encryptionKey`，实测单号绑定 SIWC → 资格验证 → 开启通道 → Responses 流式推理与计费账本核验
+- [ ] Phase 2：评估并按需补充 SIWC WebSocket 续链（`previous_response_id` 同连接复用）与 `codex_vscode` UA 自动旁路回落原生 Codex OAuth

@@ -1,0 +1,94 @@
+/* Base elements and shared primitives. Values come from tokens.css. */
+:root {
+  font: var(--text-body);
+  color: var(--label);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+*{box-sizing:border-box}
+body{margin:0;min-width:0;background:transparent}
+h1,h2,h3,h4,p,dl,dd{margin:0}
+p{color:var(--z-color-text-secondary)}
+button,input,textarea,select{font:inherit}
+::selection{background:color-mix(in srgb,var(--accent) 24%,transparent)}
+.tabular{font-variant-numeric:tabular-nums}
+.mono{font-family:var(--font-mono);font-size:.94em;letter-spacing:-.01em}
+.muted{color:var(--label-3)}
+/* Lucide icons: a lighter stroke sits better next to 13–14 px text. */
+svg.lucide{stroke-width:1.85;flex:none}
+
+/* Focus: a soft accent ring for keyboard users only. */
+:focus-visible{outline:3px solid var(--focus-ring);outline-offset:1px}
+/* Text fields draw their focus ring on the field box (box-shadow), not on the inner input. */
+:is(input:not([type=checkbox],[type=radio],[type=range],[type=file]),textarea):focus-visible{outline:none}
+:focus:not(:focus-visible){outline:none}
+
+/* Library weights are literal utilities: control text reads at medium, headings at semibold. */
+.font-heavy{font-weight:600}
+.font-emphasis{font-weight:500}
+
+/* Panel: one card per topic. */
+.panel{background:var(--surface);border-radius:var(--radius-card);box-shadow:var(--shadow-card);padding:var(--space-5);min-width:0}
+.panel+.panel{margin-top:var(--space-4)}
+.panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin-bottom:var(--space-5)}
+.panel-head:last-child{margin-bottom:0}
+.panel-title{display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1 1 260px}
+.panel-icon{display:grid;place-items:center;flex:none;width:30px;height:30px;border-radius:var(--radius-control);background:var(--accent-tint);color:var(--accent-text)}
+.panel-title h2,.panel-title h3{font:var(--text-headline);color:var(--label)}
+.panel-title p{margin-top:2px;font-size:13px;line-height:1.6;color:var(--label-2)}
+.panel-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Form field: label, control, optional help text. */
+.field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:13px}
+.field-label{font-weight:500;color:var(--label)}
+.help{font-size:var(--text-footnote);line-height:1.6;color:var(--label-3)}
+
+/* Pill: compact status capsule; add .dot for a leading status dot. */
+.pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:var(--radius-pill);font-size:var(--text-footnote);font-weight:500;line-height:1;white-space:nowrap;background:var(--neutral-tint);color:var(--label-2)}
+.pill.dot::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.pill.tone-success{background:var(--green-tint);color:var(--green-text)}
+.pill.tone-danger{background:var(--red-tint);color:var(--red-text)}
+.pill.tone-warning{background:var(--orange-tint);color:var(--orange-text)}
+.pill.tone-info,.pill.tone-primary{background:var(--accent-tint);color:var(--accent-text)}
+.pill.tone-neutral{background:var(--neutral-tint);color:var(--label-2)}
+/* The dot itself carries the system colour; the text keeps its accessible shade. */
+.pill.tone-success.dot::before{background:var(--green)}
+.pill.tone-danger.dot::before{background:var(--red)}
+.pill.tone-warning.dot::before{background:var(--orange)}
+.pill.tone-info.dot::before,.pill.tone-primary.dot::before{background:var(--accent)}
+.pill.pulse::before{animation:status-pulse 1.4s ease-in-out infinite}
+
+/* Text tones for inline emphasis. */
+.text-success{color:var(--green-text)}
+.text-danger{color:var(--red-text)}
+.text-warning{color:var(--orange-text)}
+.text-info{color:var(--accent-text)}
+
+/* Notice: inline message inside a panel or dialog. */
+.notice{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:var(--radius-md);font-size:13px;line-height:1.6;overflow-wrap:anywhere;background:var(--neutral-tint);color:var(--label-2)}
+.notice.review-actions{flex-wrap:wrap}
+.notice.review-actions>span{flex-basis:22rem}
+@media(max-width:600px){
+  .notice.review-actions>span{flex-basis:calc(100% - 26px)}
+  .notice.review-actions>button{margin-left:25px}
+}
+.notice>svg{flex:none;margin-top:3px}
+.notice>span{flex:1;min-width:0}
+.notice.tone-success{background:var(--green-tint);color:var(--green-text)}
+.notice.tone-danger{background:var(--red-tint);color:var(--red-text)}
+.notice.tone-warning{background:var(--orange-tint);color:var(--orange-text)}
+.notice.tone-info{background:var(--accent-tint);color:var(--accent-text)}
+
+/* Disclosure: a chevron that turns with the open state, and content that settles in. */
+.disclosure>summary{display:flex;align-items:center;gap:6px;list-style:none;cursor:pointer;border-radius:var(--radius-sm)}
+.disclosure>summary::-webkit-details-marker{display:none}
+.disclosure>summary::before{content:'';flex:none;width:6px;height:6px;margin:0 3px 0 1px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(-45deg);opacity:.7;transition:transform var(--dur-spring) var(--spring-snappy)}
+.disclosure[open]>summary::before{transform:rotate(45deg)}
+details[open]>:not(summary){animation:disclose var(--dur-pop) var(--ease-out)}
+@keyframes disclose{from{opacity:0;transform:translateY(calc(-1 * var(--shift-sm)))}}
+
+@media(max-width:600px){.panel{padding:var(--space-4)}}
+
+.text-xs.font-heavy { font-weight: 500; }

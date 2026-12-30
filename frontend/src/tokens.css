@@ -1,0 +1,300 @@
+/*
+ * Design tokens. See docs/ui-design-spec.md.
+ *
+ * Our own semantic tokens live on :root. The host injects its --z-* theme as
+ * inline styles on <html>, so the mapping onto @codex-proxy/ui is declared on
+ * <body>: custom properties set there win for everything rendered inside the
+ * page, including dialogs and menus teleported to <body>.
+ */
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surfaces: inherit CPR host's --z-* theme tokens so light/dark and custom presets match seamlessly. */
+  --canvas: var(--z-color-bg-layout, #f5f5f7);
+  --surface: var(--z-color-bg-container, #ffffff);
+  --surface-raised: var(--z-color-bg-elevated, #ffffff);
+  --surface-fill: var(--z-color-fill-alter, #f2f2f5);          /* inset wells, read-only values */
+  --material: color-mix(in srgb, var(--canvas) 72%, transparent);
+  --material-raised: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+  --material-solid: var(--canvas);
+
+  /* Labels */
+  --label: var(--z-color-text, #1d1d1f);
+  --label-2: var(--z-color-text-secondary, #4e4e53);
+  --label-3: var(--z-color-text-tertiary, #6a6a70);
+  --label-disabled: var(--z-color-text-disabled, #a1a1a6);
+
+  /* Lines and fills */
+  --separator: var(--z-color-border-secondary, rgb(60 60 67 / 13%));
+  --separator-strong: var(--z-color-border, rgb(60 60 67 / 22%));
+  --hairline: rgb(0 0 0 / 10%);
+  --fill-1: rgb(120 120 128 / 8%);   /* hover */
+  --fill-2: rgb(120 120 128 / 14%);  /* pressed, idle wells */
+  --fill-3: rgb(120 120 128 / 22%);  /* tracks */
+
+  /* Accent and status. *-text variants keep 4.5:1 on surfaces. */
+  --accent: var(--z-color-primary, #0071e3);
+  --accent-hover: var(--z-color-primary-hover, color-mix(in srgb, var(--accent) 88%, white));
+  --accent-pressed: var(--z-color-primary-active, color-mix(in srgb, var(--accent) 86%, black));
+  --accent-text: var(--z-color-primary-text, var(--accent));
+  --on-accent: #ffffff;
+  --red: #ff3b30;     --red-text: #dc2626;
+  --orange: #ff9500;  --orange-text: #b45309;
+  --green: #10b981;   --green-text: #0f8a5f;
+  --teal-text: #0f766e;
+  --info-text: #0284c7;
+  --tint-strength: 12%;
+  --accent-tint: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --accent-tint-strong: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  --red-tint: color-mix(in srgb, var(--red) var(--tint-strength), var(--surface));
+  --orange-tint: color-mix(in srgb, var(--orange) 14%, var(--surface));
+  --green-tint: color-mix(in srgb, var(--green) var(--tint-strength), var(--surface));
+  --neutral-tint: color-mix(in srgb, #787880 12%, var(--surface));
+  --focus-ring: color-mix(in srgb, var(--accent) 55%, transparent);
+  --thumb: var(--surface);           /* selected segment */
+
+  /* Type scale: size/line-height */
+  --text-title: 600 20px/1.35 var(--font-ui);
+  --text-headline: 600 16px/1.4 var(--font-ui);
+  --text-body: 400 14px/1.6 var(--font-ui);
+  --text-control: 13px;
+  --text-footnote: 12px;
+  --text-caption: 11px;
+
+  /* Spacing (4 px grid) */
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-8: 32px;
+  --page-pad: clamp(14px, 1.8vw, 28px);
+
+  /* Shape */
+  --radius-sm: 6px;
+  --radius-control: 8px;
+  --radius-md: 10px;
+  --radius-card: 14px;
+  --radius-sheet: 18px;
+  --radius-pill: 999px;
+  --control-h: 32px;
+  --control-h-sm: 28px;
+  --control-h-lg: 40px;
+
+  /* Elevation */
+  --shadow-card: 0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 2px rgb(0 0 0 / 4%), 0 2px 10px rgb(0 0 0 / 3%);
+  --shadow-control: 0 0 0 0.5px rgb(0 0 0 / 14%), 0 1px 1.5px rgb(0 0 0 / 8%);
+  --shadow-raised: 0 0 0 0.5px rgb(0 0 0 / 12%), 0 4px 12px rgb(0 0 0 / 8%), 0 16px 36px rgb(0 0 0 / 12%);
+  --shadow-sheet: 0 0 0 0.5px rgb(0 0 0 / 10%), 0 24px 64px rgb(0 0 0 / 22%);
+  --scrim: rgb(0 0 0 / 24%);
+  --blur-material: blur(24px) saturate(180%);
+
+  /* Layout */
+  --toolbar-h: 56px;
+  --sticky-top: 0px;
+
+  /* Motion. Springs are step responses of damped springs sampled as linear();
+     the cubic fallback below is used where linear() is unsupported. */
+  --dur-press: 100ms;
+  --dur-hover: 160ms;
+  --dur-pop: 220ms;
+  --dur-exit: 140ms;
+  --dur-spring: 420ms;
+  --dur-sheet: 460ms;
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  --ease-in: cubic-bezier(.4, 0, 1, 1);
+  --ease-emphasized: cubic-bezier(.32, .72, 0, 1);
+  --spring-smooth: var(--ease-emphasized);
+  --spring-snappy: var(--ease-emphasized);
+  /* Travel is driven by tokens so Reduce Motion can zero it in one place. */
+  --shift-sm: 4px;
+  --shift-md: 8px;
+  --pop-scale: .97;
+  --press-scale: .97;
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    /* smooth: damping 1.0 (no overshoot); snappy: damping 0.85 (~0.6% overshoot) */
+    --spring-smooth: linear(0, 0.044, 0.142, 0.26, 0.38, 0.491, 0.588, 0.671, 0.74, 0.796, 0.841, 0.877, 0.905, 0.927, 0.945, 0.958, 0.968, 0.976, 0.982, 0.986, 0.99, 0.992, 0.994, 0.996, 0.997, 0.998, 0.998, 0.999, 1);
+    --spring-snappy: linear(0, 0.041, 0.137, 0.259, 0.386, 0.507, 0.615, 0.708, 0.784, 0.845, 0.893, 0.929, 0.955, 0.974, 0.987, 0.996, 1.001, 1.004, 1.006, 1.006, 1.006, 1.005, 1.005, 1.004, 1.003, 1.002, 1.002, 1.001, 1);
+  }
+}
+
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --canvas: var(--z-color-bg-layout, #0b111c);
+  --surface: var(--z-color-bg-container, #111a29);
+  --surface-raised: var(--z-color-bg-elevated, #162133);
+  --surface-fill: var(--z-color-fill-alter, #162133);
+  --material-raised: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+  --material-solid: var(--surface);
+  --label: var(--z-color-text, #d8e2ee);
+  --label-2: var(--z-color-text-secondary, #bac4d2);
+  --label-3: var(--z-color-text-tertiary, #a3aebf);
+  --label-disabled: var(--z-color-text-disabled, #64748b);
+  --separator: var(--z-color-border-secondary, rgb(235 235 245 / 11%));
+  --separator-strong: var(--z-color-border, rgb(235 235 245 / 18%));
+  --hairline: rgb(255 255 255 / 10%);
+  --fill-1: rgb(148 163 184 / 14%);
+  --fill-2: rgb(148 163 184 / 22%);
+  --fill-3: rgb(148 163 184 / 30%);
+  --accent: var(--z-color-primary, #5983f4);
+  --accent-hover: var(--z-color-primary-hover, color-mix(in srgb, var(--accent) 85%, white));
+  --accent-pressed: var(--z-color-primary-active, color-mix(in srgb, var(--accent) 86%, black));
+  --accent-text: var(--z-color-primary-text, #7ea4ff);
+  --red: #f87171;     --red-text: #f87171;
+  --orange: #fbbf24;  --orange-text: #fbbf24;
+  --green: #34d399;   --green-text: #34d399;
+  --teal-text: #2dd4bf;
+  --info-text: #38bdf8;
+  --tint-strength: 18%;
+  --accent-tint: color-mix(in srgb, var(--accent) 20%, var(--surface));
+  --accent-tint-strong: color-mix(in srgb, var(--accent) 30%, var(--surface));
+  --orange-tint: color-mix(in srgb, var(--orange) 18%, var(--surface));
+  --neutral-tint: color-mix(in srgb, #94a3b8 20%, var(--surface));
+  --focus-ring: color-mix(in srgb, var(--accent) 65%, transparent);
+  --thumb: var(--surface-raised);
+  --shadow-card: 0 0 0 1px var(--separator);
+  --shadow-control: 0 0 0 1px var(--separator-strong), 0 1px 2px rgb(0 0 0 / 28%);
+  --shadow-raised: 0 0 0 1px var(--separator-strong), 0 10px 30px rgb(0 0 0 / 50%);
+  --shadow-sheet: 0 0 0 1px var(--separator-strong), 0 28px 72px rgb(0 0 0 / 60%);
+  --scrim: rgb(0 0 0 / 52%);
+}
+
+/* Larger targets for touch input (44 px for primary hit areas). */
+@media (pointer: coarse) {
+  :root { --control-h: 40px; --control-h-sm: 36px; --control-h-lg: 44px; }
+}
+
+@media (min-width: 686px) {
+  :root { --sticky-top: var(--toolbar-h); }
+}
+
+/* Reduce Motion: keep the information, drop the travel. Cross-fades stay. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --shift-sm: 0px;
+    --shift-md: 0px;
+    --pop-scale: 1;
+    --press-scale: 1;
+    --spring-smooth: ease-out;
+    --spring-snappy: ease-out;
+    --dur-spring: 160ms;
+    --dur-sheet: 180ms;
+  }
+}
+
+/* Map the tokens onto @codex-proxy/ui. */
+body {
+  --z-font-family: var(--font-ui);
+  --z-font-family-code: var(--font-mono);
+  --font-weight-bold: 600;
+
+  --z-color-bg-layout: var(--canvas);
+  --z-color-bg-container: var(--surface);
+  --z-color-bg-elevated: var(--surface-raised);
+  --z-color-bg-mask: var(--scrim);
+  --z-color-bg-text-hover: color-mix(in srgb, var(--label) 6%, var(--surface-raised));
+  --z-color-bg-text-active: color-mix(in srgb, var(--label) 10%, var(--surface-raised));
+  --z-color-bg-container-disabled: color-mix(in srgb, var(--label) 5%, var(--surface));
+  --z-color-fill-secondary: var(--fill-2);
+  --z-color-fill-tertiary: var(--fill-1);
+  --z-color-fill-quaternary: color-mix(in srgb, var(--label) 3%, var(--surface));
+  --z-color-fill-alter: var(--surface-fill);
+  --z-color-border: var(--separator-strong);
+  --z-color-border-secondary: var(--separator);
+  --z-color-split: var(--separator);
+
+  --z-color-text: var(--label);
+  --z-color-text-heading: var(--label);
+  --z-color-text-secondary: var(--label-2);
+  --z-color-text-tertiary: var(--label-3);
+  --z-color-text-quaternary: var(--label-3);
+  --z-color-text-disabled: var(--label-disabled);
+
+  --z-color-primary: var(--accent);
+  --z-color-primary-hover: var(--accent-hover);
+  --z-color-primary-active: var(--accent-pressed);
+  --z-color-primary-text: var(--accent-text);
+  --z-color-primary-text-hover: var(--accent-hover);
+  --z-color-primary-text-active: var(--accent-pressed);
+  --z-color-primary-container: var(--accent-tint);
+  --z-color-primary-container-hover: var(--accent-tint-strong);
+  --z-color-primary-on-container: var(--accent-text);
+  --z-color-primary-border: color-mix(in srgb, var(--accent) 45%, var(--surface));
+  --z-color-link: var(--accent-text);
+  --z-color-link-hover: var(--accent-hover);
+  --z-color-info: var(--accent);
+  --z-color-info-text: var(--accent-text);
+  --z-color-info-container: var(--accent-tint);
+  --z-color-info-on-container: var(--accent-text);
+  --z-control-item-bg-active: var(--accent-tint);
+  --z-control-item-bg-active-hover: var(--accent-tint-strong);
+  --z-control-outline: var(--focus-ring);
+
+  --z-color-success: var(--green);
+  --z-color-success-text: var(--green-text);
+  --z-color-success-container: var(--green-tint);
+  --z-color-success-on-container: var(--green-text);
+  --z-color-warning: var(--orange);
+  --z-color-warning-text: var(--orange-text);
+  --z-color-warning-container: var(--orange-tint);
+  --z-color-warning-on-container: var(--orange-text);
+  --z-color-error: var(--red);
+  --z-color-error-text: var(--red-text);
+  --z-color-error-container: var(--red-tint);
+  --z-color-error-on-container: var(--red-text);
+
+  --z-button-primary-bg: var(--accent);
+  --z-button-primary-hover-bg: var(--accent-hover);
+  --z-button-primary-active-bg: var(--accent-pressed);
+  --z-button-primary-color: var(--on-accent);
+  --z-button-secondary-bg: var(--surface);
+  --z-button-secondary-hover-bg: color-mix(in srgb, var(--label) 4%, var(--surface));
+  --z-button-secondary-active-bg: color-mix(in srgb, var(--label) 9%, var(--surface));
+  --z-icon-button-secondary-bg: transparent;
+  --z-icon-button-secondary-hover-bg: var(--fill-1);
+  --z-icon-button-secondary-active-bg: var(--fill-2);
+
+  --z-input-bg: var(--surface);
+  --z-input-hover-bg: var(--surface);
+  --z-input-active-bg: var(--surface);
+  --z-input-shadow: inset 0 0 0 1px var(--separator-strong);
+  --z-input-hover-shadow: inset 0 0 0 1px color-mix(in srgb, var(--label) 30%, transparent);
+  --z-input-active-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  --z-input-error-active-bg: var(--surface);
+  --z-input-error-active-shadow: inset 0 0 0 1px var(--red), 0 0 0 3px color-mix(in srgb, var(--red) 20%, transparent);
+
+  /* Opaque mixes: the actions column is sticky and must hide what scrolls under it. */
+  --z-table-header-bg: var(--surface);
+  --z-table-row-bg: var(--surface);
+  --z-table-row-stripe-bg: var(--surface);
+  --z-table-row-hover-bg: color-mix(in srgb, var(--label) 3.5%, var(--surface));
+  --z-table-row-selected-bg: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  --z-table-row-selected-hover-bg: color-mix(in srgb, var(--accent) 11%, var(--surface));
+  --z-table-row-height: 56px;
+  --z-table-row-height-sm: 40px;
+
+  --z-card-bg: var(--surface);
+  --z-modal-bg: var(--surface);
+  --z-popover-header-bg: var(--surface-fill);
+  --z-menu-item-selected-bg: var(--fill-2);
+  --z-switch-unchecked-bg: var(--fill-3);
+  --z-progress-remaining-color: var(--fill-2);
+  --z-scrollbar-thumb-bg: color-mix(in srgb, var(--label) 22%, transparent);
+  --z-scrollbar-thumb-hover-bg: color-mix(in srgb, var(--label) 36%, transparent);
+
+  --z-box-shadow: var(--shadow-raised);
+  --z-box-shadow-secondary: var(--shadow-card);
+  --z-box-shadow-tertiary: var(--shadow-control);
+  --z-card-shadow: var(--shadow-card);
+
+  --z-font-size: var(--text-control);
+  --z-font-size-sm: var(--text-footnote);
+  --z-font-size-xs: var(--text-caption);
+  --z-control-height: var(--control-h);
+  --z-control-height-sm: var(--control-h-sm);
+  --z-control-height-lg: var(--control-h-lg);
+  --z-border-radius-sm: var(--radius-sm);
+  --z-border-radius: var(--radius-control);
+  --z-border-radius-lg: var(--radius-md);
+  --z-card-border-radius: var(--radius-sheet);
+}

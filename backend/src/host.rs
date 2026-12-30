@@ -1,0 +1,318 @@
+//! CPR 宿主调用封装：状态存储、OpenAI OAuth 账号列表、插件实例热重载同步
+
+use gateway_plugin_sdk::{
+    ErrorCode, PluginFault,
+    call::{
+        host::{
+            self, AuthRuntimeAccount, StateDeleteRequest, StateDeleteResult, StateGetRequest,
+            StateGetResult, StatePutRequest, StatePutResult,
+        },
+        middleware::{MiddlewareHeader, http::Version},
+    },
+    client::{HostClient, HttpBody, HttpFrame, HttpRequest as DispatchRequest},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const STATE_LIMIT: usize = 60_000;
+
+pub fn fault(message: impl Into<String>) -> PluginFault {
+    PluginFault::new(ErrorCode::Rejected, message)
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn now_secs() -> i64 {
+    (now_ms() / 1000) as i64
+}
+
+pub async fn meta<I: Serialize, O: DeserializeOwned>(
+    host: &HostClient,
+    method: &str,
+    input: I,
+) -> Result<O, PluginFault> {
+    let reply = host
+        .call(
+            method,
+            serde_json::to_value(input).map_err(|_| fault("宿主请求编码失败"))?,
+            vec![],
+        )
+        .await
+        .map_err(|e| e.into_plugin_fault())?;
+    if !reply.payload.is_empty() {
+        return Err(fault("宿主元数据返回格式无效"));
+    }
+    serde_json::from_value(reply.result).map_err(|_| fault("宿主返回解码失败"))
+}
+
+pub async fn auth_runtime(
+    host: &HostClient,
+    account_id: &str,
+) -> Result<AuthRuntimeAccount, PluginFault> {
+    let r = host
+        .call(
+            host::AUTH_GET_RUNTIME,
+            json!({}),
+            serde_json::to_vec(&json!({ "account_id": account_id })).unwrap(),
+        )
+        .await
+        .map_err(|e| e.into_plugin_fault())?;
+    serde_json::from_slice(&r.payload).map_err(|_| fault("读取账户运行状态失败"))
+}
+
+pub async fn state_get(
+    host: &HostClient,
+    ns: &str,
+    key: &str,
+) -> Result<Option<host::StateRecord>, PluginFault> {
+    let r: StateGetResult = meta(
+        host,
+        host::STATE_GET,
+        StateGetRequest {
+            namespace: ns.into(),
+            key: key.into(),
+        },
+    )
+    .await?;
+    Ok(r.record)
+}
+
+pub async fn state_put<T: Serialize>(
+    host: &HostClient,
+    ns: &str,
+    key: &str,
+    value: &T,
+    expected_version: Option<u64>,
+) -> Result<u64, PluginFault> {
+    let encoded = serde_json::to_value(value).map_err(|_| fault("状态编码失败"))?;
+    if serde_json::to_vec(&encoded).unwrap().len() > STATE_LIMIT {
+        return Err(fault("单条状态超过插件命名空间上限"));
+    }
+    let r: StatePutResult = meta(
+        host,
+        host::STATE_PUT,
+        StatePutRequest {
+            namespace: ns.into(),
+            key: key.into(),
+            value: encoded,
+            expected_version,
+        },
+    )
+    .await?;
+    Ok(r.version)
+}
+
+pub async fn state_delete(host: &HostClient, ns: &str, key: &str) -> Result<(), PluginFault> {
+    if let Some(r) = state_get(host, ns, key).await? {
+        let _: StateDeleteResult = meta(
+            host,
+            host::STATE_DELETE,
+            StateDeleteRequest {
+                namespace: ns.into(),
+                key: key.into(),
+                expected_version: r.version,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn admin(
+    host: &HostClient,
+    method: &str,
+    uri: &str,
+    data: Option<Value>,
+) -> Result<Value, PluginFault> {
+    let body = data
+        .map(|v| HttpBody::from_bytes(serde_json::to_vec(&v).unwrap()))
+        .unwrap_or_else(HttpBody::empty);
+    let mut r = host
+        .dispatch_http(DispatchRequest {
+            settings: Value::Null,
+            method: method.into(),
+            uri: uri.into(),
+            version: Version::Http11,
+            headers: vec![MiddlewareHeader {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            }],
+            timeout_ms: Some(15_000),
+            body,
+        })
+        .await?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = r.body.read().await? {
+        if let HttpFrame::Data(chunk) = frame {
+            if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+                let _ = r.body.close().await;
+                return Err(fault("宿主管理接口响应过大"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let msg = parsed
+        .as_ref()
+        .and_then(|v| v["message"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if !(200..300).contains(&r.status) {
+        return Err(fault(match msg.as_deref() {
+            Some(m) => format!("宿主接口失败（HTTP {}）：{m}", r.status),
+            None => format!("宿主接口失败（HTTP {}）", r.status),
+        }));
+    }
+    let v = parsed.ok_or_else(|| fault("宿主管理接口返回格式无效"))?;
+    if v["code"] != 200 {
+        return Err(fault(format!(
+            "宿主接口返回异常：{}",
+            msg.as_deref().unwrap_or("未知错误")
+        )));
+    }
+    Ok(v["data"].clone())
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CprOpenAiAccount {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub status: String,
+    pub enabled: bool,
+    pub authentication_kind: String,
+    pub outbound_proxy_id: Option<String>,
+    pub outbound_proxy_name: Option<String>,
+    pub groups: Vec<String>,
+}
+
+/// 分页读取 CPR 中所有 OpenAI OAuth 账号（用于双授权挂载列表）
+pub async fn list_openai_oauth_accounts(
+    host: &HostClient,
+) -> Result<Vec<CprOpenAiAccount>, PluginFault> {
+    let mut out = Vec::new();
+    for page in 1..=200 {
+        let data = admin(
+            host,
+            "GET",
+            &format!("/api/admin/accounts?page={page}&pageSize=100"),
+            None,
+        )
+        .await?;
+        let items = data["items"]
+            .as_array()
+            .ok_or_else(|| fault("读取账号列表格式无效"))?;
+        for item in items {
+            let provider = item["provider"].as_str().unwrap_or_default();
+            let auth_kind = item["authenticationKind"]
+                .as_str()
+                .or_else(|| item["authKind"].as_str())
+                .unwrap_or("oauth");
+            if !provider.eq_ignore_ascii_case("openai") || !auth_kind.eq_ignore_ascii_case("oauth")
+            {
+                continue;
+            }
+            let id = item["id"].as_str().unwrap_or_default().to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            let groups = item["groups"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|g| g["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(CprOpenAiAccount {
+                id,
+                name: item["name"].as_str().unwrap_or_default().to_owned(),
+                email: item["email"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                plan_type: item["planType"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                status: item["status"].as_str().unwrap_or("normal").to_owned(),
+                enabled: item["enabled"].as_bool().unwrap_or(false),
+                authentication_kind: auth_kind.to_owned(),
+                outbound_proxy_id: item["outboundProxyId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                outbound_proxy_name: item["outboundProxyName"]
+                    .as_str()
+                    .or_else(|| item["outboundProxy"]["name"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                groups,
+            });
+        }
+        let total = data["total"].as_u64().unwrap_or(0) as usize;
+        if items.len() < 100 || page * 100 >= total {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 递增自身插件实例的 `configuration.syncNonce`，触发 CPR 宿主重新执行 `upstream_adapter.register`
+/// 以实时生效最新启用的 `account_ids` 列表；`secrets` 传空对象以保留已保存的 `encryptionKey`。
+pub async fn trigger_adapter_resync(
+    host: &HostClient,
+    instance_id: &str,
+) -> Result<u64, PluginFault> {
+    let list = admin(host, "GET", "/api/admin/plugins/instances", None).await?;
+    let instances = list
+        .as_array()
+        .ok_or_else(|| fault("读取插件实例列表失败"))?;
+    let current = instances
+        .iter()
+        .find(|item| item["id"].as_str() == Some(instance_id))
+        .ok_or_else(|| fault("未找到当前插件实例，无法自动同步适配器绑定"))?;
+
+    let mut cfg = current["configuration"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let next_nonce = cfg
+        .get("syncNonce")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(1);
+    cfg.insert("syncNonce".into(), json!(next_nonce));
+
+    let payload = json!({
+        "id": instance_id,
+        "instance": {
+            "expectedRevision": current["revision"],
+            "name": current["name"],
+            "artifactSha256": current["artifactSha256"],
+            "enabled": current["enabled"],
+            "configuration": Value::Object(cfg),
+            "secrets": {},
+            "bindings": current["bindings"],
+        }
+    });
+    let res = admin(
+        host,
+        "POST",
+        "/api/admin/plugins/instances/update",
+        Some(payload),
+    )
+    .await?;
+    Ok(res["configRevision"].as_u64().unwrap_or(next_nonce))
+}

@@ -1,0 +1,2 @@
+Third-party dependencies are managed via backend/Cargo.toml (Rust) and frontend/package.json (Vue 3, @codex-proxy/ui, @lucide/vue).
+All runtime dependencies use permissive open-source licenses (MIT / Apache-2.0 / ISC / BSD).

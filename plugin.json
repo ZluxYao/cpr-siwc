@@ -1,0 +1,81 @@
+{
+  "manifestVersion": 2,
+  "publisher": "personal",
+  "name": "cpr-siwc",
+  "displayName": "CPR SIWC 双授权",
+  "version": "0.1.0",
+  "description": "为 CPR 内置 OpenAI OAuth 账号挂载 Sign in with ChatGPT (SIWC) 双授权：OA 保留额度与套餐同步，SIWC 独立加密托管并经 upstream_adapter 转发 Responses 推理",
+  "license": "MIT",
+  "engines": { "codex-proxy-rs": ">=3.70.0-rc.4, <=3.70.0" },
+  "main": "bin/cpr-siwc",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "upstream_adapter": {
+      "version": 5,
+      "inputFormats": ["openai"],
+      "outputFormats": ["openai"]
+    },
+    "management": { "version": 2 },
+    "maintenance": {}
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "encryptionKey": {
+        "type": "string",
+        "title": "SIWC 凭据加密口令",
+        "description": "建议设置至少 16 位强随机口令，插件将通过 SHA-256 派生 AES-256-GCM 密钥加密保存 SIWC 令牌"
+      },
+      "agentName": {
+        "type": "string",
+        "title": "默认应用名（agent_name_hint）",
+        "description": "首次 SIWC 动态注册与出站 User-Agent 使用的应用标识",
+        "default": "CPR-SIWC"
+      },
+      "syncNonce": {
+        "type": "integer",
+        "title": "适配器同步版本号",
+        "description": "由插件在开启/关闭账号 SIWC 开关时自动递增以热更新接管账号列表，无需手改",
+        "default": 0
+      }
+    },
+    "additionalProperties": false
+  },
+  "secretFields": ["encryptionKey"],
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css",
+    "legal/NOTICE.md": "text/plain",
+    "legal/THIRD_PARTY.txt": "text/plain"
+  },
+  "state": [
+    {
+      "namespace": "siwc",
+      "schemaVersion": 1,
+      "schema": { "type": "object" },
+      "maximumRecords": 2048,
+      "maximumBytes": 16777216,
+      "maximumValueBytes": 65536,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "auth_sessions",
+      "schemaVersion": 1,
+      "schema": { "type": "object" },
+      "maximumRecords": 256,
+      "maximumBytes": 2097152,
+      "maximumValueBytes": 32768,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "config",
+      "schemaVersion": 1,
+      "schema": { "type": "object" },
+      "maximumRecords": 16,
+      "maximumBytes": 1048576,
+      "maximumValueBytes": 65536,
+      "migratesFrom": []
+    }
+  ]
+}
