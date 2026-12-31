@@ -1,5 +1,15 @@
 # CPR SIWC 双授权（`cpr-siwc`）开发日志
 
+## 2026-12-31 (Asia/Shanghai) — `v0.1.9`：放开 CPR 宿主版本上限至 `>=3.70.0-rc.4`，支持 CPR 升级后自动启动
+
+- **问题**：CPR 升级至 `3.71.0` 时，原清单声明 `>=3.70.0-rc.4, <=3.70.0` 导致重启后保持未启动。
+- **改动**：
+  - [plugin.json](file:///Users/zlux/subPlugin/cpr-siwc/plugin.json)：`engines.codex-proxy-rs` 改为 `>=3.70.0-rc.4`，版本递增至 `0.1.9`（同步更新 [Cargo.toml](file:///Users/zlux/subPlugin/cpr-siwc/backend/Cargo.toml)、[Cargo.lock](file:///Users/zlux/subPlugin/cpr-siwc/backend/Cargo.lock)、[package.json](file:///Users/zlux/subPlugin/cpr-siwc/frontend/package.json)）；
+  - [host_compatibility.rs](file:///Users/zlux/subPlugin/cpr-siwc/backend/tests/host_compatibility.rs)：新增 `!requirement.comparators.is_empty()` 校验并覆盖 `3.70.1 / 3.71.0 / 3.99.0 / 4.0.0`；
+  - 新增 [v0.1.9.md](file:///Users/zlux/subPlugin/cpr-siwc/docs/releases/v0.1.9.md)，更新 [TASKS.md](file:///Users/zlux/subPlugin/cpr-siwc/TASKS.md)。
+- **验证**：`cargo fmt --check`、`cargo test --locked --offline`（14 项单测 + 1 项宿主兼容测试，15/15 通过）。
+- **未验证项**：待 GitHub Actions 发包后在真实 CPR `3.71.0` 宿主机升级并验证重启自动启动。
+
 ## 2026-12-31 (Asia/Shanghai) — `v0.1.8`：修复复制链接时弹窗闪烁与授权热重载竞态抖动
 
 - **问题**：用户反馈在 CPR 沙箱 iframe 中点击「复制链接」时界面会一闪一闪，且完成 SIWC 授权后页面偶发错乱。
